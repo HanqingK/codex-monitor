@@ -18,6 +18,9 @@ public struct AccountQuotaWindow: Decodable, Equatable {
         case resetsAt = "resets_at"
     }
 
+    /// Official Codex reports consumed quota. The panel shows what is left.
+    public var remainingPercent: Int { 100 - min(100, max(0, usedPercent)) }
+
     /// The official backend uses generic primary/secondary slots. Derive the
     /// name from the reported duration so other plan window sizes are accurate.
     public var title: String {
@@ -59,16 +62,16 @@ public struct AccountSnapshot: Decodable, Equatable {
     public var isRefreshing: Bool { refreshing == true }
 }
 
-public enum QuotaUsageLevel: Equatable {
+public enum QuotaRemainingLevel: Equatable {
     case low, medium, high
 }
 
-/// Pure display wording for the signed-in ChatGPT account. Usage thresholds
+/// Pure display wording for the signed-in ChatGPT account. Remaining thresholds
 /// choose a color only; they never infer that the account is blocked.
 public enum AccountRules {
-    public static func usageCaption(percent: Int, limited: Bool) -> String {
-        if limited { return "已用 \(percent)% · 官方 Codex 报告当前受额度限制" }
-        return "已用 \(percent)%"
+    public static func remainingCaption(percent: Int, limited: Bool) -> String {
+        if limited { return "剩余 \(percent)% · 官方 Codex 报告当前受额度限制" }
+        return "剩余 \(percent)%"
     }
 
     public static func planName(_ plan: String) -> String? {
@@ -91,14 +94,10 @@ public enum AccountRules {
         }
     }
 
-    public static func usageLevel(_ percent: Int) -> QuotaUsageLevel {
-        if percent >= 90 { return .high }
-        if percent >= 70 { return .medium }
-        return .low
-    }
-
-    public static func clampedPercent(_ percent: Int) -> Double {
-        Double(min(100, max(0, percent)))
+    public static func remainingLevel(_ remainingPercent: Int) -> QuotaRemainingLevel {
+        if remainingPercent <= 10 { return .low }
+        if remainingPercent <= 30 { return .medium }
+        return .high
     }
 
     public static func resetRemaining(resetsAt: Double?, now: Double, stale: Bool) -> String {

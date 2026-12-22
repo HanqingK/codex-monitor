@@ -18,7 +18,7 @@ A read-only, local-only macOS panel that shows your active Codex conversations a
 - ETA from the distribution of completed historical turns (median + P25/P75 window), per-project when enough samples exist.
 - Click a row to hand `codex://threads/<id>` to the official Codex client.
 - Expandable per-task detail; project filter; manual refresh; resilient to brief feed hiccups.
-- A card at the top of the panel shows the signed-in Codex account's masked email, plan, 5-hour and weekly quota usage, and reset countdowns. Quota refreshes in the background every 60 seconds, with a manual refresh button beside the account. If a refresh fails, the last successful snapshot stays visible and is marked stale. Signed-out, API-key, unsupported, missing-CLI and other failure states explain the reason without affecting tasks.
+- A card at the top of the panel shows the signed-in Codex account's masked email, plan, remaining 5-hour and weekly quota, and reset countdowns. Quota refreshes in the background every 60 seconds, with a manual refresh button beside the account. If a refresh fails, the last successful snapshot stays visible and is marked stale. Signed-out, API-key, unsupported, missing-CLI and other failure states explain the reason without affecting tasks.
 
 Account quota uses the official Codex `account/read` and `account/rateLimits/read` methods. Monitor locates the CLI bundled with the official ChatGPT/Codex app first, then the official standalone CLI and `codex` on `PATH`; use a recent version that exposes both methods. The quota snapshot lives only in the local service's memory. Monitor never switches accounts, consumes reset credits, or treats a high usage percentage as an account ban.
 

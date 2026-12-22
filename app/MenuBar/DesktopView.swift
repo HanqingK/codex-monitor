@@ -507,28 +507,29 @@ struct AccountQuotaCard: View {
         .frame(height: 20)
     }
 
-    private func usageColor(_ level: QuotaUsageLevel) -> Color {
+    private func remainingColor(_ level: QuotaRemainingLevel) -> Color {
         switch level {
-        case .low: return usageBlue
+        case .high: return usageBlue
         case .medium: return usageAmber
-        case .high: return usageRed
+        case .low: return usageRed
         }
     }
 
     private func row(_ window: AccountQuotaWindow, limited: Bool, stale: Bool) -> some View {
-        let level = AccountRules.usageLevel(window.usedPercent)
+        let remaining = window.remainingPercent
+        let level = AccountRules.remainingLevel(remaining)
         return HStack(spacing: 7) {
             Text(window.title)
                 .font(.system(size: 10.5))
                 .foregroundStyle(Palette.secondary)
                 .lineLimit(1)
                 .frame(width: 78, alignment: .leading)
-            Text("\(window.usedPercent)%")
+            Text("剩 \(remaining)%")
                 .font(.system(size: 10.5, weight: .medium))
                 .monospacedDigit()
                 .foregroundStyle(Palette.primary)
-                .frame(width: 30, alignment: .trailing)
-            UsageProgressBar(percent: AccountRules.clampedPercent(window.usedPercent), color: usageColor(level), stale: stale)
+                .frame(width: 50, alignment: .trailing)
+            UsageProgressBar(percent: Double(remaining), color: remainingColor(level), stale: stale)
                 .frame(height: 5)
             Text(AccountRules.resetRemaining(resetsAt: window.resetsAt, now: now, stale: stale))
                 .font(.system(size: 10.5, weight: .regular))
@@ -538,7 +539,7 @@ struct AccountQuotaCard: View {
                 .help(AccountRules.resetDateText(window.resetsAt))
         }
         .frame(height: 22)
-        .help(window.title + " · " + AccountRules.usageCaption(percent: window.usedPercent, limited: limited) + (stale ? " · 上次成功读取，可能已过期" : "") + " · " + AccountRules.resetDateText(window.resetsAt))
+        .help(window.title + " · " + AccountRules.remainingCaption(percent: remaining, limited: limited) + (stale ? " · 上次成功读取，可能已过期" : "") + " · " + AccountRules.resetDateText(window.resetsAt))
     }
 
     @ViewBuilder private var message: some View {
@@ -586,7 +587,7 @@ struct UsageProgressBar: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(Int(percent))%")
+        .accessibilityLabel("剩余 \(Int(percent))%")
     }
 }
 
