@@ -15,6 +15,7 @@ enum Palette {
     static let blue = Color(red: 0.16, green: 0.40, blue: 0.67)
     static let amber = Color(red: 0.78, green: 0.40, blue: 0.08)
     static let neutral = Color(red: 0.40, green: 0.44, blue: 0.50)
+    static let success = Color(red: 0.12, green: 0.56, blue: 0.38)
 }
 
 enum PanelMetrics {
@@ -23,6 +24,8 @@ enum PanelMetrics {
     static let headerHeight: CGFloat = 42
     static let filterHeight: CGFloat = 34
     static let recentHeaderHeight: CGFloat = 28
+    static let sectionSpacing: CGFloat = 14
+    static let groupRadius: CGFloat = 10
     static let footerHeight: CGFloat = 32
     static let noticeHeight: CGFloat = 30
     static let arrowHeight: CGFloat = 9
@@ -187,8 +190,8 @@ struct DesktopPanel: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) { rowContent }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
                 }
                 .frame(height: liveListHeight)
             }
@@ -197,47 +200,59 @@ struct DesktopPanel: View {
 
     private var measuredRows: some View {
         VStack(spacing: 0) { rowContent }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 2)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
     }
 
     @ViewBuilder private var rowContent: some View {
         let rows = store.shown
-        if rows.isEmpty {
+        if rows.isEmpty && store.pending.isEmpty && store.history.isEmpty {
             Text("此项目下没有运行任务。")
                 .font(.system(size: 12))
                 .foregroundStyle(Palette.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 28)
-        } else {
-            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                TaskRowView(row: row, now: store.displayNow, opening: store.openingId == row.id, expanded: store.expanded.contains(row.id), density: .dense, toggleExpanded: { store.toggleExpanded(row.id) }, open: { store.open(row) }, hoverChanged: { store.setHover(row.id, inside: $0) })
-                if index < rows.count - 1 { Rectangle().fill(Palette.stroke).frame(height: 1).padding(.leading, 25) }
+        }
+        if !rows.isEmpty {
+            sectionHeader("运行中", icon: "play.circle.fill", count: rows.count, tone: .running)
+            SectionGroup(tone: .running) {
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                    TaskRowView(row: row, now: store.displayNow, opening: store.openingId == row.id, expanded: store.expanded.contains(row.id), density: .dense, toggleExpanded: { store.toggleExpanded(row.id) }, open: { store.open(row) }, hoverChanged: { store.setHover(row.id, inside: $0) })
+                    if index < rows.count - 1 { sectionDivider }
+                }
             }
+            .padding(.bottom, PanelMetrics.sectionSpacing)
         }
         if !store.pending.isEmpty {
-            historyHeader("待处理", icon: "flag.fill", count: store.pending.count)
-            historyRows(store.pendingShown, pending: true)
-            if store.pending.count > 3 {
-                Button(store.pendingExpanded ? "收起待处理" : "展开其余 \(store.pending.count - 3) 条待处理") {
-                    store.pendingExpanded.toggle()
+            sectionHeader("待处理", icon: "flag.fill", count: store.pending.count, tone: .pending)
+            SectionGroup(tone: .pending) {
+                historyRows(store.pendingShown, pending: true)
+                if store.pending.count > 3 {
+                    sectionDivider
+                    Button(store.pendingExpanded ? "收起待处理" : "展开其余 \(store.pending.count - 3) 条待处理") {
+                        store.pendingExpanded.toggle()
+                    }
+                    .buttonStyle(.plain).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.blue).padding(.vertical, 8)
                 }
-                .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.blue).padding(.vertical, 6)
             }
+            .padding(.bottom, PanelMetrics.sectionSpacing)
         }
         if !store.history.isEmpty {
-            historyHeader("最近完成", icon: "checkmark.circle.fill", count: store.history.count)
-            historyRows(store.recentShown, pending: false)
-            if store.history.count > 5 {
-                HStack(spacing: 18) {
-                    if store.recentLimit < store.history.count {
-                        Button("查看更多完成记录") { store.recentLimit += 10 }
+            sectionHeader("最近完成", icon: "checkmark.circle.fill", count: store.history.count, tone: .history)
+            SectionGroup(tone: .history) {
+                historyRows(store.recentShown, pending: false)
+                if store.history.count > 5 {
+                    sectionDivider
+                    HStack(spacing: 18) {
+                        if store.recentLimit < store.history.count {
+                            Button("查看更多完成记录") { store.recentLimit += 10 }
+                        }
+                        if store.recentLimit > 5 {
+                            Button("收起") { store.recentLimit = 5 }
+                        }
                     }
-                    if store.recentLimit > 5 {
-                        Button("收起") { store.recentLimit = 5 }
-                    }
+                    .buttonStyle(.plain).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.blue).padding(.vertical, 9)
                 }
-                .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.blue).padding(.vertical, 8)
             }
         }
     }
@@ -249,23 +264,34 @@ struct DesktopPanel: View {
                              toggleFlag: { store.toggleFlag(row.id) }, open: { store.open(row) },
                              hoverChanged: { store.setHover(row.id, inside: $0) })
             if row.id != rows.last?.id {
-                Rectangle().fill(Palette.stroke).frame(height: 1).padding(.leading, 25)
+                sectionDivider
             }
         }
     }
 
-    private func historyHeader(_ title: String, icon: String, count: Int) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: icon).foregroundStyle(Palette.live)
-            Text(title).fontWeight(.semibold)
+    private var sectionDivider: some View {
+        Rectangle().fill(Palette.stroke).frame(height: 1).padding(.horizontal, 6)
+    }
+
+    private func sectionHeader(_ title: String, icon: String, count: Int, tone: SectionTone) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(tone.accent)
+                .frame(width: 17, height: 17)
+                .background(Circle().fill(tone.accent.opacity(0.12)))
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Palette.primary.opacity(0.88))
             Spacer()
-            Text("\(count) 条").monospacedDigit()
+            Text("\(count) 条")
+                .font(.system(size: 10.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Palette.secondary)
         }
-        .font(.system(size: 11))
-        .foregroundStyle(Palette.secondary)
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 7)
         .frame(height: PanelMetrics.recentHeaderHeight)
-        .padding(.top, 6)
+        .padding(.bottom, 4)
     }
 
     private var projectPicker: some View {
@@ -329,6 +355,38 @@ struct DesktopPanel: View {
         if store.filter == ProjectFilter.all { return "全部项目" }
         if store.filter == ProjectFilter.none { return "未归入项目" }
         return store.feed?.projects?.first(where: { $0.id == store.filter })?.name ?? "全部项目"
+    }
+}
+
+enum SectionTone {
+    case running, pending, history
+
+    var accent: Color {
+        switch self {
+        case .running: return Palette.live
+        case .pending: return Palette.amber
+        case .history: return Palette.success
+        }
+    }
+}
+
+struct SectionGroup<Content: View>: View {
+    let tone: SectionTone
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(spacing: 0, content: content)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: PanelMetrics.groupRadius, style: .continuous)
+                    .fill(Color.primary.opacity(0.032))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: PanelMetrics.groupRadius, style: .continuous)
+                    .stroke(tone.accent.opacity(0.15), lineWidth: 1)
+            )
     }
 }
 
@@ -815,7 +873,7 @@ enum RowStyle {
 
     static func completedAccent(_ status: String?) -> Color {
         switch status {
-        case "completed": return Palette.live
+        case "completed": return Palette.success
         case "failed", "error": return Color(red: 0.72, green: 0.22, blue: 0.18)
         case "interrupted", "cancelled", "canceled": return Palette.amber
         default: return Palette.neutral
