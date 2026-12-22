@@ -1,8 +1,7 @@
 import AppKit
 
-// 1024 px icon master. Native Big Sur proportions: a small transparent margin,
-// a soft graphite squircle, hairline edge, and one quiet mint pulse. The app
-// itself stays almost monochrome; the icon is only a small warm accent in Dock.
+// Flat light icon in the panel's own language: near-white squircle, hairline
+// edge, a quiet cloud bed and one deep-green monoline pulse (Palette.live).
 let out = CommandLine.arguments[1]
 let px = 1024
 let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
@@ -14,40 +13,39 @@ let tile = CGRect(x: 96, y: 96, width: 832, height: 832)
 let radius: CGFloat = 188
 let shape = CGPath(roundedRect: tile, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
-// Outer shadow is part of the master so it looks settled on the Dock.
 ctx.saveGState()
-ctx.setShadow(offset: CGSize(width: 0, height: -18), blur: 34, color: NSColor.black.withAlphaComponent(0.28).cgColor)
-ctx.addPath(shape); ctx.setFillColor(NSColor(calibratedWhite: 0.12, alpha: 1).cgColor); ctx.fillPath()
+ctx.setShadow(offset: CGSize(width: 0, height: -14), blur: 28, color: NSColor.black.withAlphaComponent(0.10).cgColor)
+ctx.addPath(shape); ctx.setFillColor(NSColor(calibratedWhite: 0.97, alpha: 1).cgColor); ctx.fillPath()
 ctx.restoreGState()
 
-// Graphite surface, light from top-left, fading into deep ink at the foot.
-ctx.saveGState()
-ctx.addPath(shape); ctx.clip()
-let colors = [NSColor(calibratedRed: 0.22, green: 0.26, blue: 0.27, alpha: 1).cgColor,
-              NSColor(calibratedRed: 0.12, green: 0.145, blue: 0.15, alpha: 1).cgColor,
-              NSColor(calibratedRed: 0.075, green: 0.09, blue: 0.095, alpha: 1).cgColor] as CFArray
-let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 0.54, 1])!
-ctx.drawLinearGradient(grad, start: CGPoint(x: 200, y: 940), end: CGPoint(x: 830, y: 110), options: [])
-
-// Soft overhead sheen, a subtle inner edge and a faint bottom highlight.
-let sheen = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [NSColor.white.withAlphaComponent(0.20).cgColor, NSColor.white.withAlphaComponent(0).cgColor] as CFArray, locations: [0, 1])!
-ctx.drawRadialGradient(sheen, startCenter: CGPoint(x: 430, y: 900), startRadius: 0, endCenter: CGPoint(x: 430, y: 760), endRadius: 760, options: [])
+ctx.saveGState(); ctx.addPath(shape); ctx.clip()
+let colors = [NSColor(calibratedWhite: 0.995, alpha: 1).cgColor,
+              NSColor(calibratedRed: 0.945, green: 0.955, blue: 0.95, alpha: 1).cgColor] as CFArray
+let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1])!
+ctx.drawLinearGradient(grad, start: CGPoint(x: 512, y: 928), end: CGPoint(x: 512, y: 96), options: [])
 ctx.restoreGState()
 
 ctx.saveGState()
-ctx.addPath(CGPath(roundedRect: tile.insetBy(dx: 2, dy: 2), cornerWidth: radius - 2, cornerHeight: radius - 2, transform: nil))
-ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.16).cgColor); ctx.setLineWidth(4); ctx.strokePath()
+ctx.addPath(CGPath(roundedRect: tile.insetBy(dx: 1.5, dy: 1.5), cornerWidth: radius - 1.5, cornerHeight: radius - 1.5, transform: nil))
+ctx.setStrokeColor(NSColor(calibratedRed: 0.80, green: 0.83, blue: 0.815, alpha: 1).cgColor); ctx.setLineWidth(3); ctx.strokePath()
 ctx.restoreGState()
 
-// Pulse: round-capped, optically centred, with a restrained mint tint.
+let cloud = CGMutablePath()
+cloud.addRoundedRect(in: CGRect(x: 250, y: 330, width: 524, height: 250), cornerWidth: 120, cornerHeight: 120)
+cloud.addEllipse(in: CGRect(x: 300, y: 430, width: 260, height: 260))
+cloud.addEllipse(in: CGRect(x: 470, y: 470, width: 300, height: 300))
+cloud.addEllipse(in: CGRect(x: 600, y: 400, width: 220, height: 220))
+ctx.saveGState()
+ctx.addPath(cloud); ctx.setFillColor(NSColor(calibratedRed: 0.885, green: 0.925, blue: 0.905, alpha: 1).cgColor); ctx.fillPath()
+ctx.restoreGState()
+
 let pulse = CGMutablePath()
-let pts: [(CGFloat, CGFloat)] = [(206, 512), (322, 512), (408, 724), (558, 274), (668, 536), (818, 536)]
+let pts: [(CGFloat, CGFloat)] = [(286, 512), (392, 512), (452, 648), (560, 352), (640, 540), (742, 540)]
 pulse.move(to: CGPoint(x: pts[0].0, y: pts[0].1))
 for p in pts.dropFirst() { pulse.addLine(to: CGPoint(x: p.0, y: p.1)) }
 ctx.saveGState()
-ctx.setShadow(offset: CGSize(width: 0, height: -7), blur: 24, color: NSColor(calibratedRed: 0.36, green: 0.78, blue: 0.64, alpha: 0.26).cgColor)
-ctx.addPath(pulse); ctx.setLineWidth(58); ctx.setLineCap(.round); ctx.setLineJoin(.round)
-ctx.setStrokeColor(NSColor(calibratedRed: 0.86, green: 0.95, blue: 0.91, alpha: 1).cgColor); ctx.strokePath()
+ctx.addPath(pulse); ctx.setLineWidth(52); ctx.setLineCap(.round); ctx.setLineJoin(.round)
+ctx.setStrokeColor(NSColor(calibratedRed: 0.09, green: 0.52, blue: 0.34, alpha: 1).cgColor); ctx.strokePath()
 ctx.restoreGState()
 
 NSGraphicsContext.restoreGraphicsState()
