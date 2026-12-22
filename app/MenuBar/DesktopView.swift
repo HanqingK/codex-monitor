@@ -313,8 +313,8 @@ struct DesktopPanel: View {
 struct PanelSurface: View {
     var body: some View {
         ZStack {
-            Rectangle().fill(.regularMaterial)
-            LinearGradient(colors: [Color.white.opacity(0.22), Color.clear], startPoint: .top, endPoint: .bottom)
+            Rectangle().fill(.thinMaterial)
+            LinearGradient(colors: [Color.white.opacity(0.10), Color.clear], startPoint: .top, endPoint: .bottom)
         }
     }
 }
@@ -842,7 +842,7 @@ struct HoverCardView: View {
     private var completedCardBackground: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.regularMaterial)
-            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(LinearGradient(colors: [Color.white.opacity(0.22), Color.clear], startPoint: .top, endPoint: .bottom))
+            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(LinearGradient(colors: [Color.white.opacity(0.10), Color.clear], startPoint: .top, endPoint: .bottom))
             RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.black.opacity(0.10), lineWidth: 1)
         }
         .shadow(color: .black.opacity(0.20), radius: 14, y: 5)
@@ -992,7 +992,7 @@ struct HoverCardView: View {
         .background(
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.regularMaterial)
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(LinearGradient(colors: [Color.white.opacity(0.22), Color.clear], startPoint: .top, endPoint: .bottom))
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(LinearGradient(colors: [Color.white.opacity(0.10), Color.clear], startPoint: .top, endPoint: .bottom))
                 RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.black.opacity(0.10), lineWidth: 1)
             }
             .shadow(color: .black.opacity(0.20), radius: 14, y: 5)
@@ -1050,8 +1050,8 @@ struct AnchoredPanelView: View {
         .frame(width: PanelMetrics.width, height: store.panelHeight + PanelMetrics.arrowHeight, alignment: .top)
         .background(
             ZStack {
-                PanelShape(arrowX: store.arrowX).fill(.regularMaterial)
-                PanelShape(arrowX: store.arrowX).fill(LinearGradient(colors: [Color.white.opacity(0.22), Color.clear], startPoint: .top, endPoint: .bottom))
+                PanelShape(arrowX: store.arrowX).fill(.thinMaterial)
+                PanelShape(arrowX: store.arrowX).fill(LinearGradient(colors: [Color.white.opacity(0.10), Color.clear], startPoint: .top, endPoint: .bottom))
                 PanelShape(arrowX: store.arrowX).stroke(Color.black.opacity(0.10), lineWidth: 1)
             }
             .shadow(color: .black.opacity(0.20), radius: 14, y: 5)
