@@ -93,6 +93,17 @@ def snapshot(root=ROOT, sources=None):
                 sample_id=(tid,duration)
                 groups[row['project_id']].append(sample_id); groups[None].append(sample_id)
             row['turns'].append(dict(status=state,start=start,end=end,duration=duration,tid=tid))
+        # Older Codex databases may not expose read receipts. Only trust
+        # receipts that point to a terminal turn in this thread's history.
+        columns = {col[1] for col in db.execute('pragma main.table_info(thread_read_receipts)')}
+        if {'thread_id', 'first_unread_turn'} <= columns:
+            for uid, first in db.execute("""
+                select thread_id, first_unread_turn from main.thread_read_receipts
+                where first_unread_turn is not null"""):
+                if uid in rows:
+                    rows[uid]['unread'] = any(
+                        t['tid'] == first and t['end'] is not None and t['status'] != 'inProgress'
+                        for t in rows[uid]['turns'])
         active=[]
         for uid,path,effort,hint_offset in db.execute("""
           select t.id,t.rollout_path,t.reasoning_effort,rollout_byte_offset from threads t join hist.thread_turns ON thread_id=id

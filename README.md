@@ -19,6 +19,12 @@ A read-only, local-only macOS panel that shows your active Codex conversations a
 - Click a row to hand `codex://threads/<id>` to the official Codex client.
 - Expandable per-task detail; project filter; manual refresh; resilient to brief feed hiccups.
 
+## Following up on completed conversations
+
+The menu shows five recent conversations per project filter, with ten more per click. Flag a conversation to keep it under Pending until you unflag it. Pending shows three rows by default, with flagged items first. A conversation appears only once and moves back to the live list while running.
+
+On first use the app looks back seven days for unread results. That starting date stays fixed, so new unread results do not expire. Automatic detection depends on matching local Codex read receipts. Without a match, conversations still appear in history and can be flagged. The app stores flagged conversation IDs and the initial cutoff in local preferences. It never writes to Codex.
+
 ## Build and run
 
 Requires macOS 14+ and Xcode Command Line Tools (Swift).

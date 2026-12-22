@@ -56,6 +56,14 @@ class TestMonitor(unittest.TestCase):
             db.execute("update hist.thread_turns set status='completed',completed_at=1000 where thread_id='a' and turn_id='t2'")
             db.commit()
             self.assertNotIn('last', read()['a'])  # completed projection wins for history
+            db.execute('create table thread_read_receipts(thread_id,first_unread_turn)')
+            db.execute("insert into thread_read_receipts values('a','t2')")
+            db.commit()
+            self.assertTrue(read()['a']['unread'])
+            for value in ('t3', None):
+                db.execute('update thread_read_receipts set first_unread_turn=?', (value,))
+                db.commit()
+                self.assertFalse(read()['a'].get('unread'))
             p = root/'session.jsonl'
             p.write_text(chr(10).join([
                 json.dumps({'timestamp': stamp(50), 'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 't2'}}),

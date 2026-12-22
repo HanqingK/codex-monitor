@@ -57,6 +57,7 @@ public struct TaskRow: Decodable, Identifiable {
     public let operation: OperationInfo?
     public let eta: EtaInfo?
     public let attentionKind: String?
+    public let unread: Bool?
     public let source: String?
 
     public enum CodingKeys: String, CodingKey {
@@ -68,7 +69,7 @@ public struct TaskRow: Decodable, Identifiable {
         case createdAt = "created"
         case phaseStart = "phase_start"
         case phaseAge = "phase_age"
-        case label, detail, turnState, note, stage, operation, eta, attentionKind, source
+        case label, detail, turnState, note, stage, operation, eta, attentionKind, source, unread
     }
 
     public var displayProject: String {
@@ -262,7 +263,7 @@ public enum MonitorRules {
     public static func recentRows(_ rows: [TaskRow], now: Double) -> [TaskRow] {
         rows.filter { row in
             guard let end = row.completedEnd else { return false }
-            return end <= now + 120 && now - end <= 86400
+            return end <= now + 120
         }.sorted { a, b in
             let ea = a.completedEnd ?? 0, eb = b.completedEnd ?? 0
             if ea != eb { return ea > eb }
@@ -367,27 +368,25 @@ public enum MonitorRules {
             return StatusPresentation(symbol: "clock.badge.exclamationmark", title: "数据延迟", tooltip: "本机任务数据已陈旧，点击查看详情", tone: .offline)
         }
         let live = liveRows(feed.rows)
-        let recentCount = recentRows(feed.rows, now: now).count
-        let recentNote = recentCount > 0 ? "。近 24 小时完成 \(recentCount) 个" : ""
         let waiting = live.filter { $0.kind == .waitingForYou }
         if let task = waiting.first {
             return StatusPresentation(symbol: "exclamationmark.circle.fill", title: "\(waiting.count) 待处理",
-                tooltip: "\(waiting.count) 个任务等待你处理，例如 \(task.displayProject)：\(task.title)" + recentNote, tone: .waiting)
+                tooltip: "\(waiting.count) 个任务等待你处理，例如 \(task.displayProject)：\(task.title)", tone: .waiting)
         }
         let active = live.filter { $0.kind == .working || $0.kind == .finishing }
         if let task = active.first {
             let longest = active.map { $0.elapsed(now: now) }.max() ?? 0
             return StatusPresentation(symbol: "waveform.path.ecg", title: "\(active.count) 运行 · \(compactElapsed(longest))",
-                tooltip: "\(active.count) 个任务运行中，最久 \(shortDuration(longest))。\(task.displayProject)：\(task.phaseTitle(now: now))" + recentNote, tone: .working)
+                tooltip: "\(active.count) 个任务运行中，最久 \(shortDuration(longest))。\(task.displayProject)：\(task.phaseTitle(now: now))", tone: .working)
         }
         let quiet = live.filter { $0.kind == .quiet }
         let unknown = live.filter { $0.kind == .other }
         let uncertain = quiet.count + unknown.count
         if uncertain > 0 {
             let detail = !quiet.isEmpty ? "\(quiet.count) 个任务长时间没有新记录" : "\(unknown.count) 个任务的状态暂时无法确认"
-            return StatusPresentation(symbol: "pause.circle", title: "\(uncertain) 待核实", tooltip: detail + "，点击核实" + recentNote, tone: .quiet)
+            return StatusPresentation(symbol: "pause.circle", title: "\(uncertain) 待核实", tooltip: detail + "，点击核实", tone: .quiet)
         }
-        return StatusPresentation(symbol: "checkmark.circle", title: "空闲", tooltip: "本机当前没有运行中的 Codex 任务" + recentNote, tone: .idle)
+        return StatusPresentation(symbol: "checkmark.circle", title: "空闲", tooltip: "本机当前没有运行中的 Codex 任务", tone: .idle)
     }
 }
 

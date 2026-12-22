@@ -159,7 +159,7 @@ struct DesktopPanel: View {
     @ViewBuilder private var content: some View {
         if store.feed == nil && !store.connected {
             statusPlaceholder(symbol: "wifi.exclamationmark", title: "正在连接本机服务", subtitle: "连接后自动显示活跃对话，无需刷新。")
-        } else if store.live.isEmpty && store.recentShown.isEmpty {
+        } else if store.live.isEmpty && store.recent.isEmpty {
             statusPlaceholder(symbol: store.connected ? "checkmark.circle" : "wifi.exclamationmark", title: store.connected ? "当前没有运行任务" : "连接中断", subtitle: store.connected ? "开始对话后，进度会自动出现在这里。" : "正在重试本机只读服务。")
         } else {
             feed
@@ -215,30 +215,54 @@ struct DesktopPanel: View {
                 if index < rows.count - 1 { Rectangle().fill(Palette.stroke).frame(height: 1).padding(.leading, 25) }
             }
         }
-        let recent = store.recentShown
-        if !recent.isEmpty {
-            recentHeader(count: recent.count)
-            ForEach(Array(recent.enumerated()), id: \.element.id) { index, row in
-                CompletedRowView(row: row, now: store.displayNow, opening: store.openingId == row.id, open: { store.open(row) }, hoverChanged: { store.setHover(row.id, inside: $0) })
-                if index < recent.count - 1 { Rectangle().fill(Palette.stroke).frame(height: 1).padding(.leading, 25) }
+        if !store.pending.isEmpty {
+            historyHeader("待处理", icon: "flag.fill", count: store.pending.count)
+            historyRows(store.pendingShown, pending: true)
+            if store.pending.count > 3 {
+                Button(store.pendingExpanded ? "收起待处理" : "展开其余 \(store.pending.count - 3) 条待处理") {
+                    store.pendingExpanded.toggle()
+                }
+                .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.blue).padding(.vertical, 6)
+            }
+        }
+        if !store.history.isEmpty {
+            historyHeader("最近完成", icon: "checkmark.circle.fill", count: store.history.count)
+            historyRows(store.recentShown, pending: false)
+            if store.history.count > 5 {
+                HStack(spacing: 18) {
+                    if store.recentLimit < store.history.count {
+                        Button("查看更多完成记录") { store.recentLimit += 10 }
+                    }
+                    if store.recentLimit > 5 {
+                        Button("收起") { store.recentLimit = 5 }
+                    }
+                }
+                .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.blue).padding(.vertical, 8)
             }
         }
     }
 
-    private func recentHeader(count: Int) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(Palette.live.opacity(0.8))
-            Text("最近完成")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Palette.secondary)
-            Spacer(minLength: 4)
-            Text("\(count) 个 · 近 24 小时")
-                .font(.system(size: 10.5, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(Palette.tertiary)
+    private func historyRows(_ rows: [TaskRow], pending: Bool) -> some View {
+        ForEach(rows) { row in
+            CompletedRowView(row: row, now: store.displayNow, opening: store.openingId == row.id,
+                             flagged: store.flagged.contains(row.id), pending: pending,
+                             toggleFlag: { store.toggleFlag(row.id) }, open: { store.open(row) },
+                             hoverChanged: { store.setHover(row.id, inside: $0) })
+            if row.id != rows.last?.id {
+                Rectangle().fill(Palette.stroke).frame(height: 1).padding(.leading, 25)
+            }
         }
+    }
+
+    private func historyHeader(_ title: String, icon: String, count: Int) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon).foregroundStyle(Palette.live)
+            Text(title).fontWeight(.semibold)
+            Spacer()
+            Text("\(count) 条").monospacedDigit()
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(Palette.secondary)
         .padding(.horizontal, 6)
         .frame(height: PanelMetrics.recentHeaderHeight)
         .padding(.top, 6)
@@ -260,7 +284,7 @@ struct DesktopPanel: View {
                 ForEach(all) { project in
                     Button { store.filter = project.id } label: { filterOption(project.name, project.id) }
                 }
-                let none = MonitorRules.filtered(store.live, projectId: ProjectFilter.none).count
+                let none = MonitorRules.filtered(store.live + store.recent, projectId: ProjectFilter.none).count
                 if none > 0 {
                     Divider()
                     Button { store.filter = ProjectFilter.none } label: { filterOption("未归入项目", ProjectFilter.none) }
@@ -640,7 +664,7 @@ struct TaskRowView: View {
 
 // MARK: Completed row
 
-/// A lighter two-line row for conversations that finished inside the window.
+/// A two-line row shared by pending and recent history.
 /// Identity and title on top, completion recency and duration below, with the
 /// jump action revealed on hover just like a live row. Split into small
 /// sub-views so the SwiftUI type-checker stays fast.
@@ -648,18 +672,40 @@ struct CompletedRowView: View {
     let row: TaskRow
     let now: Double
     let opening: Bool
+    let flagged: Bool
+    let pending: Bool
+    let toggleFlag: () -> Void
     let open: () -> Void
     let hoverChanged: (Bool) -> Void
     @State private var hovering = false
 
     private var status: String? { row.completedTurn?.status }
     private var accent: Color { RowStyle.completedAccent(status) }
-    private var ago: String { MonitorRules.agoText(now - (row.completedEnd ?? now)) }
+    private var ago: String { RowStyle.completionTime(row, now: now) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            identityLine
-            metaLine
+        HStack(spacing: 4) {
+            Button(action: open) {
+                VStack(alignment: .leading, spacing: 0) {
+                    identityLine
+                    metaLine
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("在 Codex 打开 " + row.title)
+            .accessibilityLabel(accessibilityText)
+            Button(action: toggleFlag) {
+                Image(systemName: flagged ? "flag.fill" : "flag")
+                    .font(.system(size: 12))
+                    .foregroundStyle(flagged ? Palette.amber : Palette.secondary)
+                    .frame(width: 26, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(flagged || hovering ? 1 : 0.5)
+            .help(flagged ? "取消稍后处理" : "稍后处理")
+            .accessibilityLabel(flagged ? "取消稍后处理" : "稍后处理")
         }
         .padding(.vertical, 6.5)
         .padding(.horizontal, 6)
@@ -670,11 +716,6 @@ struct CompletedRowView: View {
             hovering = inside
             hoverChanged(inside)
         }
-        .onTapGesture(perform: open)
-        .help(row.title)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(accessibilityText)
-        .accessibilityAction(named: "在 Codex 打开", open)
     }
 
     private var rowBackground: some View {
@@ -700,7 +741,8 @@ struct CompletedRowView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if hovering { openButton }
+            if opening { ProgressView().controlSize(.mini) }
+            else if hovering { Image(systemName: "arrow.up.forward").font(.caption) }
         }
     }
 
@@ -719,30 +761,16 @@ struct CompletedRowView: View {
                     .foregroundStyle(Palette.secondary)
             }
             Spacer(minLength: 8)
+            if pending {
+                Text(flagged ? "稍后处理" : "未读")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(flagged ? Palette.amber : Palette.blue)
+            }
             Text(MonitorRules.outcomeText(status))
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(accent.opacity(0.9))
         }
         .padding(.top, 3.5)
-    }
-
-    private var openButton: some View {
-        Button(action: open) {
-            HStack(spacing: 3) {
-                if opening { ProgressView().controlSize(.mini).frame(width: 9, height: 9) }
-                Text(opening ? "打开中" : "打开").font(.system(size: 10.5, weight: .medium))
-                Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .semibold))
-            }
-            .foregroundStyle(Palette.primary.opacity(0.80))
-            .padding(.horizontal, 5)
-            .frame(height: 22)
-            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Palette.hover))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressableButtonStyle())
-        .disabled(opening)
-        .help("在官方 Codex 打开这条对话")
-        .accessibilityLabel("在 Codex 打开 " + row.title)
     }
 }
 
@@ -751,6 +779,21 @@ struct CompletedRowView: View {
 /// Row formatting shared by the inline detail block and the floating card, so
 /// the two cannot drift apart.
 enum RowStyle {
+    static func completionTime(_ row: TaskRow, now: Double) -> String {
+        let end = row.completedEnd ?? now
+        let date = Date(timeIntervalSince1970: end)
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date(timeIntervalSince1970: now))
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: today).day ?? 0
+        if days <= 0 { return MonitorRules.agoText(now - end) }
+        let clock = String(format: "%02d:%02d", calendar.component(.hour, from: date), calendar.component(.minute, from: date))
+        if days == 1 { return "昨天 " + clock }
+        if days < 7 { return "周" + String(Array("日一二三四五六")[calendar.component(.weekday, from: date) - 1]) + " " + clock }
+        let year = calendar.component(.year, from: date)
+        let prefix = year == calendar.component(.year, from: today) ? "" : String(year) + "年"
+        return prefix + String(calendar.component(.month, from: date)) + "月" + String(calendar.component(.day, from: date)) + "日"
+    }
+
     static func accent(_ model: TaskPresentation) -> Color {
         switch model.accent {
         case .normal: return Palette.live
@@ -868,7 +911,7 @@ struct HoverCardView: View {
 
     private func completedCardStatus(_ row: TaskRow) -> some View {
         let accent = RowStyle.completedAccent(row.completedTurn?.status)
-        let ago = MonitorRules.agoText(store.displayNow - (row.completedEnd ?? store.displayNow))
+        let ago = RowStyle.completionTime(row, now: store.displayNow)
         return HStack(spacing: 5) {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 9.5, weight: .medium)).foregroundStyle(accent).frame(width: 12)
             Text(MonitorRules.outcomeText(row.completedTurn?.status)).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Palette.primary.opacity(0.88)).lineLimit(1)
@@ -894,7 +937,7 @@ struct HoverCardView: View {
     }
 
     private func completedCardFooter(_ row: TaskRow) -> some View {
-        let ago = MonitorRules.agoText(store.displayNow - (row.completedEnd ?? store.displayNow))
+        let ago = RowStyle.completionTime(row, now: store.displayNow)
         return HStack(spacing: 8) {
             Text(MonitorRules.outcomeText(row.completedTurn?.status) + " · " + ago).font(.system(size: 10.5)).foregroundStyle(Palette.secondary)
             Spacer(minLength: 0)

@@ -7,11 +7,20 @@ import SwiftUI
 
 @MainActor
 final class MonitorStore: ObservableObject {
-    @Published private(set) var feed: MonitorFeed?
+    @Published private(set) var feed: MonitorFeed? {
+        didSet { rebuildHistory() }
+    }
     @Published private(set) var connected = false
     @Published private(set) var starting = true
     @Published private(set) var failures = 0
-    @Published var filter: String = ProjectFilter.all
+    @Published var filter: String = ProjectFilter.all {
+        didSet {
+            guard oldValue != filter else { return }
+            recentLimit = 5
+            pendingExpanded = false
+            rebuildHistory()
+        }
+    }
     @Published private(set) var displayNow: Double = Date().timeIntervalSince1970
     @Published private(set) var lastRefresh: Date?
     @Published private(set) var openingId: String?
@@ -35,7 +44,11 @@ final class MonitorStore: ObservableObject {
     private var tick = 0
     private var openHintTask: Task<Void, Never>?
 
-    init(autoRefresh: Bool = true) {
+    init(autoRefresh: Bool = true, preferences: UserDefaults? = nil) {
+        let defaults = preferences ?? (autoRefresh ? UserDefaults.standard : nil)
+        self.defaults = defaults
+        self.flagged = Set(defaults?.stringArray(forKey: "followUpThreads") ?? [])
+        self.unreadSince = defaults?.object(forKey: "unreadSince") as? Double
         // Tests build a store without starting a network request.
         if autoRefresh { refresh() }
         tick = 0
@@ -87,13 +100,12 @@ final class MonitorStore: ObservableObject {
         case .success(let next):
             guard next.version == 3 else { failures += 1; connected = false; return }
             if let previous = feed, next.now < previous.now { return }
-            let changed = feed?.projects?.map(\.id) != next.projects?.map(\.id)
             feed = next
             connected = true
             failures = 0
             lastRefresh = Date()
             displayNow = max(displayNow, next.now)
-            if changed || !(next.projects ?? []).contains(where: { $0.id == filter }) { filter = ProjectFilter.all }
+            if filter != ProjectFilter.none && filter != ProjectFilter.all && !(next.projects ?? []).contains(where: { $0.id == filter }) { filter = ProjectFilter.all }
             // Forget expansion state for conversations that have ended, while
             // preserving it across the every-3-second refresh for live ones.
             let liveIds = Set(MonitorRules.liveRows(next.rows).map(\.id))
@@ -188,8 +200,47 @@ final class MonitorStore: ObservableObject {
 
     var live: [TaskRow] { MonitorRules.liveRows(feed?.rows ?? []) }
     var shown: [TaskRow] { MonitorRules.filtered(live, projectId: filter) }
-    var recent: [TaskRow] { MonitorRules.recentRows(feed?.rows ?? [], now: feed?.now ?? displayNow) }
-    var recentShown: [TaskRow] { MonitorRules.filtered(recent, projectId: filter) }
+    private let defaults: UserDefaults?
+    private var unreadSince: Double?
+    @Published private(set) var flagged: Set<String>
+    @Published var pendingExpanded = false
+    @Published var recentLimit = 5
+    private(set) var recent: [TaskRow] = []
+    private(set) var pending: [TaskRow] = []
+    private(set) var history: [TaskRow] = []
+    var pendingShown: [TaskRow] { Array(pending.prefix(pendingExpanded ? pending.count : 3)) }
+    var recentShown: [TaskRow] { Array(history.prefix(recentLimit)) }
+
+    func toggleFlag(_ id: String) {
+        if !flagged.insert(id).inserted { flagged.remove(id) }
+        defaults?.set(flagged.sorted(), forKey: "followUpThreads")
+        rebuildHistory()
+        setHover(id, inside: false)
+    }
+
+    private func rebuildHistory() {
+        guard let feed else { return }
+        // Fixed at first use. A rolling cutoff would silently drop unread work.
+        let cutoff = unreadSince ?? (feed.now - 7 * 86400)
+        if unreadSince == nil {
+            unreadSince = cutoff
+            defaults?.set(cutoff, forKey: "unreadSince")
+        }
+        recent = MonitorRules.recentRows(feed.rows, now: feed.now)
+        var saved: [TaskRow] = []
+        var unread: [TaskRow] = []
+        history = []
+        for row in MonitorRules.filtered(recent, projectId: filter) {
+            if flagged.contains(row.id) {
+                saved.append(row)
+            } else if row.unread == true && (row.completedEnd ?? 0) >= cutoff {
+                unread.append(row)
+            } else {
+                history.append(row)
+            }
+        }
+        pending = saved + unread
+    }
 
     /// Everything whose change can alter what the panel renders or how tall it
     /// is: row membership, order, phases, statuses, titles, projects, model
@@ -231,7 +282,8 @@ final class MonitorStore: ObservableObject {
             }
             parts.append(fields.joined(separator: "\u{1F}"))
         }
-        for row in recentShown {
+        for row in pendingShown + recentShown {
+            parts.append(flagged.contains(row.id) ? "flagged" : "")
             var fields: [String] = []
             fields.append(row.id)
             fields.append(row.title)
@@ -242,7 +294,8 @@ final class MonitorStore: ObservableObject {
             fields.append(openingId == row.id ? "opening" : "")
             parts.append(fields.joined(separator: "\u{1F}"))
         }
-        parts.append("recent:" + String(recentShown.count))
+        parts.append("pending:\(pending.count):\(pendingExpanded)")
+        parts.append("history:\(history.count):\(recentLimit)")
         parts.append(filter)
         parts.append((feed?.projects ?? []).map { $0.name }.joined(separator: "\u{1E}"))
         parts.append(openHint ?? "")
@@ -522,6 +575,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func hidePanel() {
         panel?.orderOut(nil)
+        store.recentLimit = 5
+        store.pendingExpanded = false
         hideHoverCard()
         removeOutsideClickMonitor()
     }
@@ -915,12 +970,50 @@ struct MonitorApp {
     let waiting = MonitorStore.preview(fixture("waiting"))
     check(waiting.presentation.tone == .waiting, "waiting for user outranks active work")
     let rec = MonitorStore.preview(fixture("recent-completed"))
-    check(rec.recent.map(\.id) == ["c1", "c4", "c2"], "recent completed sorted by end desc within 24h")
+    check(rec.recent.map(\.id) == ["c1", "c4", "c2", "c3"], "history includes older completions")
     check(rec.live.count == 2, "running rows unaffected by recent section")
     rec.selectProject("p-others")
-    check(rec.recentShown.map(\.id) == ["c1", "c4"], "recent respects project filter")
+    check(rec.recentShown.map(\.id) == ["c1", "c4", "c3"], "recent respects project filter")
     rec.selectProject("p-trigger")
     check(rec.recentShown.map(\.id) == ["c2"], "recent filter isolates project")
+    // Use isolated preferences to exercise a restart without touching the user's flags.
+    let suite = "MonitorHistoryTests." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    func historyFeed(day: Int, unread: Bool = true, running: Bool = false) -> MonitorFeed {
+        var rows = [[String: Any]]()
+        for i in 0..<24 {
+            var row: [String: Any] = ["id": String(i), "title": "Task", "project_id": i == 22 ? "other" : "demo",
+                "unread": unread && (i < 4 || i == 23),
+                "turns": [["status": "completed", "end": (100 - i) * 86400]]]
+            if running && i == 22 { row["last"] = day * 86400 }
+            rows.append(row)
+        }
+        let data = try! JSONSerialization.data(withJSONObject: ["now": day * 86400, "rows": rows])
+        return try! JSONDecoder().decode(MonitorFeed.self, from: data)
+    }
+    let first = MonitorStore(autoRefresh: false, preferences: prefs)
+    first.loadPreview(historyFeed(day: 100))
+    check(first.pending.count == 4 && first.pendingShown.count == 3, "initial unread window and cap")
+    check(first.history.last?.id == "23", "old unread remains in history")
+    check(first.recentShown.count == 5, "recent cap")
+    first.recentLimit += 10
+    first.pendingExpanded = true
+    check(first.recentShown.count == 15 && first.pendingShown.count == 4, "expand both sections")
+    first.toggleFlag("22")
+    check(first.pending.first?.id == "22" && first.history.count == 19, "flag takes priority without duplication")
+    first.filter = "other"
+    check(first.recentLimit == 5 && !first.pendingExpanded && first.pending.count == 1 && first.history.isEmpty, "filter resets paging")
+    let restored = MonitorStore(autoRefresh: false, preferences: UserDefaults(suiteName: suite))
+    restored.loadPreview(historyFeed(day: 130))
+    check(restored.pending.count == 5 && restored.pending.first?.id == "22", "flags and unread survive restart and age")
+    restored.loadPreview(historyFeed(day: 130, unread: false, running: true))
+    check(restored.pending.isEmpty && restored.live.count == 1, "read and running leave pending")
+    restored.loadPreview(historyFeed(day: 130, unread: false))
+    check(restored.pending.map(\.id) == ["22"], "flag survives reopening")
+    restored.toggleFlag("22")
+    check(restored.pending.isEmpty && restored.history.count == 24, "unflag restores history")
+
     let regressMixedJSON = #"{"id":"m1","title":"mixed","turns":[{"status":"interrupted","start":100,"end":104,"duration":4},{"status":"completed","start":50,"end":94,"duration":44}]}"#
     let regressMixed = try! JSONDecoder().decode(TaskRow.self, from: Data(regressMixedJSON.utf8))
     check(regressMixed.completedTurn?.status == "completed", "trailing abort does not override a completion")
