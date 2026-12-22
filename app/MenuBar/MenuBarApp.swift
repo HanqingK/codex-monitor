@@ -1,0 +1,934 @@
+import MonitorCore
+import AppKit
+import SwiftUI
+
+// Native desktop host. A floating panel is the reliable primary entry, with a
+// compact NSStatusItem shortcut for roomy menu bars. Refreshing is read-only.
+
+@MainActor
+final class MonitorStore: ObservableObject {
+    @Published private(set) var feed: MonitorFeed?
+    @Published private(set) var connected = false
+    @Published private(set) var starting = true
+    @Published private(set) var failures = 0
+    @Published var filter: String = ProjectFilter.all
+    @Published private(set) var displayNow: Double = Date().timeIntervalSince1970
+    @Published private(set) var lastRefresh: Date?
+    @Published private(set) var openingId: String?
+    @Published private(set) var openHint: String?
+    @Published var expanded: Set<String> = []
+    /// The row the pointer is resting on. The delegate turns it into the
+    /// floating detail card that follows the pointer.
+    @Published var hoverCardId: String?
+    /// Wired by the app delegate; fires whenever the hovered row changes.
+    var onHoverChange: ((String?) -> Void)?
+    /// Panel geometry lives in the store so the hosting view can survive a
+    /// relayout. Swapping the root view would tear down the SwiftUI tree and
+    /// drop the row hover tracking along with it.
+    @Published var panelHeight: CGFloat = 320
+    @Published var listHeight: CGFloat = 180
+    @Published var arrowX: CGFloat = PanelMetrics.width / 2
+
+    private var timer: Timer?
+    private let endpoint = URL(string: "http://127.0.0.1:8765/api")!
+    private var requestInFlight = false
+    private var tick = 0
+    private var openHintTask: Task<Void, Never>?
+
+    init(autoRefresh: Bool = true) {
+        // Tests build a store without starting a network request.
+        if autoRefresh { refresh() }
+        tick = 0
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if !self.freezePreview {
+                    self.displayNow = Date().timeIntervalSince1970
+                    if let feed = self.feed { self.displayNow = max(self.displayNow, feed.now) }
+                    self.tick += 1
+                    if MonitorStore.shouldPoll(tick: self.tick, connected: self.connected) {
+                        self.refresh()
+                    }
+                }
+            }
+        }
+    }
+
+    func refresh() {
+        guard !freezePreview, !requestInFlight else { return }
+        requestInFlight = true
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 3)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            let result: Result<MonitorFeed, Error> = {
+                if let error { return .failure(error) }
+                guard let response = response as? HTTPURLResponse, response.statusCode == 200, let data else {
+                    return .failure(NSError(domain: "Monitor", code: 1, userInfo: [NSLocalizedDescriptionKey: "本机监控返回异常"]))
+                }
+                do { return .success(try JSONDecoder().decode(MonitorFeed.self, from: data)) }
+                catch { return .failure(error) }
+            }()
+            Task { @MainActor [weak self] in self?.finish(result) }
+        }.resume()
+    }
+
+    /// Poll cadence driven by the 1 Hz timer. While the service is connected
+    /// hit /api every 3rd tick (every 3 s, matching the footer), and while it
+    /// is down keep the original retry every 2nd tick.
+    static func shouldPoll(tick: Int, connected: Bool) -> Bool {
+        guard tick > 0 else { return false }
+        return connected ? tick % 3 == 0 : tick % 2 == 0
+    }
+
+    private func finish(_ result: Result<MonitorFeed, Error>) {
+        requestInFlight = false
+        starting = false
+        switch result {
+        case .success(let next):
+            guard next.version == 3 else { failures += 1; connected = false; return }
+            if let previous = feed, next.now < previous.now { return }
+            let changed = feed?.projects?.map(\.id) != next.projects?.map(\.id)
+            feed = next
+            connected = true
+            failures = 0
+            lastRefresh = Date()
+            displayNow = max(displayNow, next.now)
+            if changed || !(next.projects ?? []).contains(where: { $0.id == filter }) { filter = ProjectFilter.all }
+            // Forget expansion state for conversations that have ended, while
+            // preserving it across the every-3-second refresh for live ones.
+            let liveIds = Set(MonitorRules.liveRows(next.rows).map(\.id))
+            if !expanded.isSubset(of: liveIds) { expanded.formIntersection(liveIds) }
+        case .failure:
+            failures += 1
+            if failures >= 5 { connected = false }
+        }
+    }
+
+    func open(_ row: TaskRow) {
+        guard row.canOpenInCodex else { return }
+        guard openingId == nil else { return }
+        openingId = row.id
+        openHint = nil
+        openHintTask?.cancel()
+        let primary = (row.isSide ? row.parentThreadId?.nonempty : nil) ?? row.id
+        postOpen(primary, row: row, allowFallback: primary != row.id)
+    }
+
+    private func postOpen(_ id: String, row: TaskRow, allowFallback: Bool) {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:8765/open/\(id)")!, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 6)
+        request.httpMethod = "POST"
+        request.setValue("open", forHTTPHeaderField: "X-Monitor")
+        request.setValue("http://127.0.0.1:8765", forHTTPHeaderField: "Origin")
+        URLSession.shared.dataTask(with: request) { [weak self] _, response, error in
+            Task { @MainActor in
+                guard let self else { return }
+                let status = (response as? HTTPURLResponse)?.statusCode
+                if error == nil, status == 204 {
+                    self.openingId = nil
+                    self.flash("已交给 Codex 打开")
+                } else if allowFallback {
+                    self.postOpen(row.id, row: row, allowFallback: false)
+                } else {
+                    self.openingId = nil
+                    self.flash("打开失败，请确认 Codex 客户端可用")
+                }
+            }
+        }.resume()
+    }
+
+    func toggleExpanded(_ id: String) {
+        if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) }
+    }
+
+    /// Remember which row the pointer is over, so the delegate can float the
+    /// detail card next to it.
+    func setHover(_ id: String, inside: Bool) {
+        let next: String? = inside ? id : (hoverCardId == id ? nil : hoverCardId)
+        guard next != hoverCardId else { return }
+        hoverCardId = next
+        onHoverChange?(next)
+    }
+
+    func row(id: String) -> TaskRow? { live.first { $0.id == id } ?? recent.first { $0.id == id } }
+
+    var freezePreview = false
+    func loadPreview(_ sample: MonitorFeed, expanded: Set<String> = []) {
+        feed = sample
+        connected = true
+        starting = false
+        displayNow = sample.now
+        self.expanded = expanded
+        freezePreview = true
+    }
+
+    private func flash(_ message: String) {
+        openHint = message
+        openHintTask?.cancel()
+        openHintTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            await MainActor.run { self?.openHint = nil }
+        }
+    }
+
+    static func preview(_ sample: MonitorFeed, expanded: Set<String> = []) -> MonitorStore {
+        let store = MonitorStore(autoRefresh: false)
+        store.feed = sample
+        store.connected = true
+        store.starting = false
+        store.displayNow = sample.now
+        store.expanded = expanded
+        store.freezePreview = true
+        return store
+    }
+
+    var showsOfflineNotice: Bool {
+        (!connected && feed != nil) || (connected && (feed?.delayed ?? 0) >= 30)
+    }
+
+    var live: [TaskRow] { MonitorRules.liveRows(feed?.rows ?? []) }
+    var shown: [TaskRow] { MonitorRules.filtered(live, projectId: filter) }
+    var recent: [TaskRow] { MonitorRules.recentRows(feed?.rows ?? [], now: feed?.now ?? displayNow) }
+    var recentShown: [TaskRow] { MonitorRules.filtered(recent, projectId: filter) }
+
+    /// Everything whose change can alter what the panel renders or how tall it
+    /// is: row membership, order, phases, statuses, titles, projects, model
+    /// names, notes, ETA metadata, expansion, filters, project names, hints
+    /// and the connection state shown in the footer.
+    ///
+    /// Ticking values (elapsed seconds, phase seconds, remaining-time phrases
+    /// and the absolute ETA range) are deliberately NOT included: SwiftUI
+    /// redraws them every second from `displayNow` in place, and rebuilding
+    /// the hosting view every second would reset scroll and flicker.
+    func panelContentSignature(now: Double) -> String {
+        var parts: [String] = []
+        for row in shown {
+            let model = row.presentation(now: now)
+            let etaPresence = (row.eta != nil && row.etaRange(now: now) != nil) ? "eta" : "no-eta"
+            let etaHelp = row.eta.map { "\($0.n)|\($0.same ? "same" : "cross")" } ?? ""
+            let operation = [row.operation?.kind ?? "", row.operation?.name ?? "", row.operation?.target ?? "", row.operation?.title ?? ""].joined(separator: "|")
+            var fields: [String] = []
+            fields.append(row.id)
+            fields.append(row.title)
+            fields.append(row.displayProject)
+            fields.append(String(row.kind.rawValue))
+            fields.append(row.statusText)
+            fields.append(model.phase)
+            fields.append(model.detail)
+            fields.append(row.phaseSummary(now: now))
+            fields.append(row.label ?? "")
+            fields.append(row.detail ?? "")
+            fields.append(etaPresence)
+            fields.append(etaHelp)
+            fields.append(openingId == row.id ? "opening" : "")
+            if expanded.contains(row.id) {
+                fields.append(String(describing: row.startTime))
+                fields.append(row.stage?.hint ?? "")
+                fields.append(row.displayNote ?? "")
+                fields.append(row.model ?? "")
+                fields.append(row.effort ?? "")
+                fields.append(operation)
+            }
+            parts.append(fields.joined(separator: "\u{1F}"))
+        }
+        for row in recentShown {
+            var fields: [String] = []
+            fields.append(row.id)
+            fields.append(row.title)
+            fields.append(row.displayProject)
+            fields.append(row.completedTurn?.status ?? "")
+            fields.append(String(row.completedEnd ?? 0))
+            fields.append(String(row.completedTurn?.duration ?? 0))
+            fields.append(openingId == row.id ? "opening" : "")
+            parts.append(fields.joined(separator: "\u{1F}"))
+        }
+        parts.append("recent:" + String(recentShown.count))
+        parts.append(filter)
+        parts.append((feed?.projects ?? []).map { $0.name }.joined(separator: "\u{1E}"))
+        parts.append(openHint ?? "")
+        parts.append(expanded.sorted().joined(separator: ","))
+        parts.append(showsOfflineNotice ? "notice" : "clean")
+        parts.append(String(feed?.delayed ?? -1))
+        parts.append(String(connected))
+        return parts.joined(separator: "\u{1D}")
+    }
+    var presentation: StatusPresentation {
+        MonitorRules.status(feed: feed, connected: connected, starting: starting, failedAttempts: failures, now: displayNow)
+    }
+    var canOpenCodex: Bool { NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex") != nil }
+    func openCodex() { NSWorkspace.shared.openApplication(at: NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex")!, configuration: .init(), completionHandler: nil) }
+}
+
+extension MonitorStore {
+    /// Runtime-free UI state checks; useful in `--selftest` and offscreen renders.
+    func selectProject(_ project: String) { filter = project }
+}
+
+/// A borderless, non-activating panel. It never pulls focus away from the app
+/// the user is working in, and its frame belongs to us alone, so the window and
+/// the content inside it can never drift apart the way a native popover does.
+@MainActor
+final class AnchorPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Where the panel body and its pointer go. `panelX` and `arrowX` are global
+/// AppKit x coordinates (negative on a display placed left of the primary),
+/// `panelTop` is the top edge of the window in that screen's coordinates.
+/// Pure maths, so it can be checked without a display or a window.
+struct PanelPlacement: Equatable {
+    let panelX: CGFloat
+    let panelWidth: CGFloat
+    let panelTop: CGFloat
+    /// Pointer tip in the panel's own 0...panelWidth coordinates.
+    let arrowX: CGFloat
+
+    func windowFrame(height: CGFloat) -> CGRect {
+        CGRect(x: panelX, y: panelTop - height, width: panelWidth, height: height)
+    }
+}
+
+enum PanelPlacementMath {
+    /// Gap kept between the panel and the usable screen edge.
+    static let screenEdgeMargin: CGFloat = 8
+    /// How far the pointer stays away from the rounded body corners.
+    static let arrowCornerInset: CGFloat = 12
+
+    /// Rules
+    /// 1. Centre the body under the status item.
+    /// 2. Shift it just enough to keep the whole panel inside the screen's
+    ///    visibleFrame, leaving `screenEdgeMargin` on each side.
+    /// 3. If the screen cannot fit the panel plus those margins (including a
+    ///    screen narrower than the panel itself), centre the panel on the
+    ///    screen so it overhangs evenly instead of being pushed off one side.
+    /// 4. On wider panels the pointer tip aims at the status item's centre;
+    ///    when the panel had to be clamped the pointer is clamped to
+    ///    `cornerRadius + arrowCornerInset` from the rounded corners.
+    /// 5. The window top sits exactly at `visibleFrame.maxY`, just under the
+    ///    menu bar, and the body extends downward by the measured height.
+    static func computePanelPlacement(anchor: CGRect, visibleFrame: CGRect, panelWidth: CGFloat = PanelMetrics.width) -> PanelPlacement {
+        let width = max(0, panelWidth)
+        let centred = anchor.midX - width / 2
+        let minX = visibleFrame.minX + screenEdgeMargin
+        let maxX = visibleFrame.maxX - width - screenEdgeMargin
+        let x: CGFloat
+        if maxX >= minX {
+            x = min(max(centred, minX), maxX)
+        } else {
+            x = visibleFrame.midX - width / 2
+        }
+        // Pointer tip: aim at the item centre, then keep it away from the
+        // rounded corners. On a panel too narrow for both insets, use the
+        // middle so the pointer never leaves the body.
+        let inset = min(PanelMetrics.cornerRadius + arrowCornerInset, width / 2)
+        let maxArrow = max(width - inset, inset)
+        let arrow = min(max(anchor.midX - x, inset), maxArrow)
+        return PanelPlacement(panelX: x, panelWidth: width, panelTop: visibleFrame.maxY, arrowX: arrow)
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var item: NSStatusItem!
+    private var panel: AnchorPanel?
+    private var panelHost: NSHostingView<AnchoredPanelView>?
+    private let store = MonitorStore()
+    private var timer: Timer?
+    private var capturePath: String?
+    private var lastSignature = ""
+    private var didCapture = false
+    private var previewMode = false
+    private var outsideClickMonitor: Any?
+    private var localClickMonitor: Any?
+    private var layoutSignature = ""
+    private var cardPanel: AnchorPanel?
+    private var cardHost: NSHostingView<HoverCardView>?
+    private var cardRowId: String?
+    private var cardAnchor: CGPoint?
+    private var cardHideWork: DispatchWorkItem?
+    private var cardSize: CGSize = .zero
+    private var pointerTimer: Timer?
+    private var statusItemAutosaveName: NSStatusItem.AutosaveName {
+        NSStatusItem.AutosaveName("codex-monitor-primary")
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Menu-bar utility: no Dock tile, no arbitrary desktop window. The only
+        // surface is an anchored popover owned by the status-bar item.
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.appearance = NSAppearance(named: .aqua)
+
+        ensureVisibleStatusItem()
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.autosaveName = statusItemAutosaveName
+        item.isVisible = true
+        if let button = item.button {
+            button.image = Self.menuGlyph()
+            button.image?.isTemplate = true
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleProportionallyDown
+            button.title = ""
+            button.target = self
+            button.action = #selector(togglePopover)
+            button.sendAction(on: [.leftMouseUp])
+            button.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+            button.toolTip = "Codex Monitor · 本机任务"
+            button.setAccessibilityLabel("Codex Monitor")
+        }
+        render()
+        store.onHoverChange = { [weak self] id in
+            Task { @MainActor in self?.hoverCardChanged(id) }
+        }
+        pointerTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tickHoverCard() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.logAnchorDiagnostics() }
+        if let index = CommandLine.arguments.firstIndex(of: "--capture"), CommandLine.arguments.indices.contains(index + 1) {
+            capturePath = CommandLine.arguments[index + 1]
+        }
+        if let index = CommandLine.arguments.firstIndex(of: "--demo"), CommandLine.arguments.indices.contains(index + 1) {
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[index + 1]))
+                let feed = try JSONDecoder().decode(MonitorFeed.self, from: data)
+                let expanded = Set((CommandLine.arguments.firstIndex(of: "--expanded").flatMap { CommandLine.arguments.indices.contains($0 + 1) ? CommandLine.arguments[$0 + 1] : nil } ?? "").split(separator: ",").map(String.init))
+                store.loadPreview(feed, expanded: expanded)
+                previewMode = true
+                showPanel()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.captureIfNeeded() }
+            } catch { fputs("demo load failed: \(error)\n", stderr) }
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.render(); self?.captureIfNeeded() }
+        }
+    }
+
+    /// macOS stores a status item's preferred position under this key. Seeding
+    /// a right-side ordinal on first launch keeps the icon out of the automatic
+    /// overflow lane on crowded menu bars; afterwards the system owns placement.
+    private func ensureVisibleStatusItem() {
+        let positionKey = "NSStatusItem Preferred Position " + statusItemAutosaveName
+        let visibleKey = "NSStatusItem Visible " + statusItemAutosaveName
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: positionKey) == nil { defaults.set(130, forKey: positionKey) }
+        defaults.set(true, forKey: visibleKey)
+    }
+
+    private static func menuGlyph() -> NSImage {
+        if let url = Bundle.main.url(forResource: "MenuGlyph", withExtension: "png"),
+           let img = NSImage(contentsOf: url) {
+            img.size = NSSize(width: 20, height: 18)
+            img.isTemplate = true
+            return img
+        }
+        let image = NSImage(size: NSSize(width: 20, height: 18), flipped: false) { _ in
+            let p = NSBezierPath()
+            p.lineWidth = 2
+            p.lineCapStyle = .round
+            p.lineJoinStyle = .round
+            let pts: [(CGFloat, CGFloat)] = [(1, 9), (5, 9), (7.5, 14), (10.5, 3), (13.5, 9.5), (19, 9.5)]
+            p.move(to: NSPoint(x: pts[0].0, y: pts[0].1))
+            for q in pts.dropFirst() { p.line(to: NSPoint(x: q.0, y: q.1)) }
+            NSColor.black.setStroke()
+            p.stroke()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
+    func render() {
+        guard let button = item.button else { return }
+        let p = store.presentation
+        let active = store.live.filter { $0.kind == .working || $0.kind == .finishing }
+        let waiting = store.live.filter { $0.kind == .waitingForYou }.count
+        let quiet = store.live.filter { $0.kind == .quiet || $0.kind == .other }.count
+        let label: String
+        if store.feed != nil, p.tone == .working, waiting == 0, quiet == 0 {
+            let longest = active.map { $0.elapsed(now: store.displayNow) }.max() ?? 0
+            label = String(active.count) + " · " + MonitorRules.compactElapsed(longest)
+        } else {
+            label = p.title
+        }
+        if button.toolTip != "Codex Monitor · " + p.tooltip { button.toolTip = "Codex Monitor · " + p.tooltip }
+        button.setAccessibilityLabel("Codex Monitor，" + label + "。" + p.tooltip)
+        button.setAccessibilityValue(label)
+        if previewMode { button.toolTip = "Codex Monitor · 示例数据" }
+        if let panel, panel.isVisible { refreshPanel() }
+    }
+
+    /// Rebuild the panel only when its content actually changed, so the list
+    /// keeps its scroll position and the window does not flicker.
+    private func refreshPanel() {
+        let signature = layoutSignatureValue()
+        guard signature != layoutSignature else { return }
+        layoutSignature = signature
+        applyLayout()
+    }
+
+    private func layoutSignatureValue() -> String {
+        store.panelContentSignature(now: store.displayNow)
+    }
+
+    @objc private func togglePopover() {
+        if let panel, panel.isVisible { hidePanel() } else { showPanel() }
+    }
+
+    /// Clicking the icon after the system moved the item into its overflow area
+    /// still opens the panel; the user should never have to hunt for a hidden
+    /// glyph.
+    @objc func openFromMenuBar(_ sender: Any?) { showPanel() }
+
+    private func showPanel() {
+        store.refresh()
+        let preLayout = PanelLayoutEngine.layout(store: store, maxHeight: PanelMetrics.maxHeight)
+        store.panelHeight = preLayout.panel
+        store.listHeight = preLayout.list
+        if panel == nil {
+            let host = NSHostingView(rootView: AnchoredPanelView(store: store, close: { [weak self] in self?.hidePanel() }))
+            let p = AnchorPanel(contentRect: NSRect(x: 0, y: 0, width: PanelMetrics.width, height: 320), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            p.isFloatingPanel = true
+            p.hidesOnDeactivate = false
+            p.becomesKeyOnlyIfNeeded = false
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = false
+            p.level = .popUpMenu
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            p.isMovable = false
+            p.isMovableByWindowBackground = false
+            p.contentView = host
+            host.autoresizingMask = [.width, .height]
+            panel = p
+            panelHost = host
+        }
+        layoutSignature = ""
+        applyLayout()
+        panelHost?.layoutSubtreeIfNeeded()
+        panel?.displayIfNeeded()
+        // Reveal only after SwiftUI has consumed the published geometry and the
+        // first rows, so the inconsistent measure-then-pin frame is never seen.
+        panel?.alphaValue = 0
+        panel?.orderFrontRegardless()
+        installOutsideClickMonitor()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            guard let self, let panel = self.panel, panel.isVisible else { return }
+            self.applyLayout()
+            self.panelHost?.layoutSubtreeIfNeeded()
+            panel.displayIfNeeded()
+            panel.alphaValue = 1
+        }
+    }
+
+    private func hidePanel() {
+        panel?.orderOut(nil)
+        hideHoverCard()
+        removeOutsideClickMonitor()
+    }
+
+    // MARK: Hover card
+
+    /// A row came under the pointer. Float the detail card next to it; the
+    /// pointer tracker closes it again once the pointer leaves both.
+    private func hoverCardChanged(_ id: String?) {
+        guard let id, let row = store.row(id: id) else { return }
+        cardHideWork?.cancel()
+        cardHideWork = nil
+        cardAnchor = NSEvent.mouseLocation
+        showHoverCard(for: row)
+    }
+
+    private func showHoverCard(for row: TaskRow) {
+        guard panel?.isVisible == true else { return }
+        if cardPanel == nil { makeHoverCardPanel() }
+        guard let cardPanel, let cardHost else { return }
+        if cardRowId != row.id {
+            cardRowId = row.id
+            cardHost.rootView = HoverCardView(store: store, rowId: row.id)
+        }
+        measureHoverCard()
+        positionHoverCard()
+        cardPanel.orderFrontRegardless()
+    }
+
+    private func makeHoverCardPanel() {
+        let host = NSHostingView(rootView: HoverCardView(store: store, rowId: ""))
+        let p = AnchorPanel(contentRect: NSRect(x: 0, y: 0, width: CardMetrics.width, height: 200), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isFloatingPanel = true
+        p.hidesOnDeactivate = false
+        p.becomesKeyOnlyIfNeeded = false
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.level = .popUpMenu
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        p.isMovable = false
+        p.isMovableByWindowBackground = false
+        p.contentView = host
+        host.autoresizingMask = [.width, .height]
+        cardPanel = p
+        cardHost = host
+    }
+
+    /// Size the card to its content, the way the main panel sizes itself.
+    private func measureHoverCard() {
+        guard let cardHost, let cardPanel else { return }
+        cardHost.frame = NSRect(origin: .zero, size: CGSize(width: CardMetrics.width, height: 400))
+        cardHost.layoutSubtreeIfNeeded()
+        var fitted = cardHost.fittingSize.height
+        cardHost.frame = NSRect(origin: .zero, size: CGSize(width: CardMetrics.width, height: max(fitted, 120)))
+        cardHost.layoutSubtreeIfNeeded()
+        fitted = cardHost.fittingSize.height
+        cardSize = CGSize(width: CardMetrics.width, height: max(fitted, 60))
+        cardPanel.setFrame(CGRect(origin: cardPanel.frame.origin, size: cardSize), display: false)
+        cardHost.layoutSubtreeIfNeeded()
+    }
+
+    /// Put the card left of the panel, with its top just above the pointer.
+    private func positionHoverCard() {
+        guard let cardPanel, let panel, let anchor = cardAnchor else { return }
+        let visible = (NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.main)?.visibleFrame ?? panel.frame
+        let gap: CGFloat = 8
+        var right = panel.frame.minX - gap
+        if right - cardSize.width < visible.minX { right = visible.minX + cardSize.width }
+        let x = right - cardSize.width
+        var top = anchor.y + 10
+        if top > visible.maxY { top = visible.maxY }
+        var y = top - cardSize.height
+        if y < visible.minY { y = visible.minY }
+        cardPanel.setFrame(CGRect(x: x, y: y, width: cardSize.width, height: cardSize.height), display: false)
+    }
+
+    private func hideHoverCard() {
+        cardHideWork?.cancel()
+        cardHideWork = nil
+        cardPanel?.orderOut(nil)
+        cardRowId = nil
+        cardAnchor = nil
+    }
+
+    /// The pointer left the row. Give it a moment to reach the card itself
+    /// before closing it, and close it as soon as it leaves the card.
+    private func tickHoverCard() {
+        guard let cardPanel, cardPanel.isVisible else { return }
+        let mouse = NSEvent.mouseLocation
+        if cardPanel.frame.contains(mouse) {
+            cardHideWork?.cancel()
+            cardHideWork = nil
+            return
+        }
+        if let id = store.hoverCardId, store.row(id: id) != nil {
+            cardHideWork?.cancel()
+            cardHideWork = nil
+            return
+        }
+        guard cardHideWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in self?.hideHoverCard() }
+        cardHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    /// Measure the content, pin the window to exactly that size, and place it
+    /// under the status item with the pointer aimed at the glyph.
+    private func applyLayout() {
+        guard let panel else { return }
+        let layout = PanelLayoutEngine.layout(store: store, maxHeight: PanelMetrics.maxHeight)
+        let anchor = statusAnchorRect()
+        // Use the display that actually holds the status item. NSScreen.main
+        // is only the screen with keyboard focus and may be the other display.
+        let screen = targetScreen(for: anchor)
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1470, height: 923)
+        let total = layout.panel + PanelMetrics.arrowHeight
+        let placement = PanelPlacementMath.computePanelPlacement(anchor: anchor, visibleFrame: visible, panelWidth: PanelMetrics.width)
+        // Publish the geometry rather than swapping the root view: a new root
+        // view would rebuild the whole SwiftUI tree and cancel the hover
+        // tracking that drives the floating detail card.
+        if store.panelHeight != layout.panel { store.panelHeight = layout.panel }
+        if store.listHeight != layout.list { store.listHeight = layout.list }
+        if store.arrowX != placement.arrowX { store.arrowX = placement.arrowX }
+        panel.setFrame(placement.windowFrame(height: total), display: true)
+        panel.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    /// The screen that owns the status item, falling back to the screen that
+    /// contains the status item's own window, and only then to the main screen.
+    private func targetScreen(for anchor: CGRect) -> NSScreen? {
+        let screens = NSScreen.screens
+        if let screen = Self.screen(containing: anchor, in: screens) { return screen }
+        if let window = item.button?.window, let screen = Self.screen(containing: window.frame, in: screens) { return screen }
+        return NSScreen.main ?? screens.first
+    }
+
+    /// Which screen holds a rect. Coordinates are global, so negative x and y
+    /// are normal on displays arranged left of or below the primary display.
+    /// A screen is a hit when it contains the rect's centre; a rect straddling
+    /// two screens goes to the one with the larger overlap.
+    static func screen(containing rect: CGRect, in screens: [NSScreen]) -> NSScreen? {
+        guard rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite else { return nil }
+        let centre = CGPoint(x: rect.midX, y: rect.midY)
+        if let match = screens.first(where: { $0.frame.contains(centre) }) { return match }
+        var best: (screen: NSScreen, area: CGFloat)?
+        for screen in screens {
+            let overlap = screen.frame.intersection(rect)
+            guard !overlap.isNull, !overlap.isEmpty else { continue }
+            let area = overlap.width * overlap.height
+            if best == nil || area > best!.area { best = (screen, area) }
+        }
+        return best?.screen
+    }
+
+    /// Write where the status item actually is, so the panel can be placed
+    /// under the glyph instead of guessing from the screen edge.
+    private func logAnchorDiagnostics() {
+        var lines: [String] = []
+        if let button = item.button {
+            let inWindow = button.convert(button.bounds, to: nil)
+            lines.append("button.window=\(String(describing: button.window?.frame))")
+            lines.append("button.windowNil=\(button.window == nil)")
+            lines.append("button.inWindow=\(inWindow)")
+            if let window = button.window {
+                lines.append("button.screen=\(window.convertToScreen(inWindow))")
+            }
+        }
+        lines.append("anchor=\(statusAnchorRect())")
+        lines.append("cgMenuBar=\(String(describing: menuBarWindowRect()))")
+        lines.append("bundleID=\(String(describing: Bundle.main.bundleIdentifier))")
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+            for entry in list {
+                let owner = entry[kCGWindowOwnerName as String] as? String ?? "-"
+                let name = entry[kCGWindowName as String] as? String ?? "-"
+                guard owner.lowercased().contains("codex") || name.lowercased().contains("codex") else { continue }
+                lines.append("cg: owner=\(owner) name=\(name) bounds=\(String(describing: entry[kCGWindowBounds as String]))")
+            }
+        }
+        try? lines.joined(separator: "\n").write(toFile: "/tmp/codex-monitor-anchor.log", atomically: true, encoding: .utf8)
+    }
+
+    /// Screen-space rect of the status item. Negative global x/y is normal on
+    /// a display placed left of or below the primary display, so the only
+    /// geometric sanity checks are: finite, non-empty, and inside the screen
+    /// that hosts the item's own window.
+    ///
+    /// On some macOS builds the button lives in a window this process cannot
+    /// see, so fall back to the CoreGraphics menu-bar window that carries our
+    /// status item name, and finally to the menu bar end of the owning screen.
+    private func statusAnchorRect() -> CGRect {
+        let screens = NSScreen.screens
+        if let button = item.button, let window = button.window {
+            let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+            let hostWindowFrame = window.frame
+            if let host = Self.screen(containing: hostWindowFrame, in: screens),
+               Self.isSaneAnchorRect(rect), host.frame.contains(rect) {
+                return rect
+            }
+        }
+        if let rect = menuBarWindowRect(), Self.isSaneAnchorRect(rect),
+           let host = Self.screen(containing: rect, in: screens), host.frame.contains(rect) {
+            return rect
+        }
+        // Last resort: the right end of the menu bar on the screen that owns
+        // the status item window (or the main screen when there is none).
+        let host = item.button?.window.flatMap { Self.screen(containing: $0.frame, in: screens) }
+            ?? NSScreen.main ?? screens.first
+        let visible = host?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1470, height: 923)
+        return CGRect(x: visible.maxX - 40, y: visible.maxY, width: 38, height: 30)
+    }
+
+    private static func isSaneAnchorRect(_ rect: CGRect) -> Bool {
+        rect.minX.isFinite && rect.minY.isFinite && rect.width.isFinite && rect.height.isFinite
+            && rect.width > 4 && rect.height > 4
+    }
+
+    /// CoreGraphics reports windows in a top-left origin space anchored at the
+    /// primary display's top-left, so a display to the left has negative X and
+    /// a display above would have negative Y. Convert with the primary
+    /// display's top edge (not the first screen's height, which is wrong when
+    /// the primary display is not the first in the list), then require the
+    /// result to sit in the menu bar of the screen that actually contains it.
+    private func menuBarWindowRect() -> CGRect? {
+        let bundleID = Bundle.main.bundleIdentifier ?? ""
+        var names: Set<String> = ["codex-monitor-primary", statusItemAutosaveName]
+        if !bundleID.isEmpty {
+            names.insert(bundleID)
+            names.insert(bundleID + ".menu")
+        }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        let screens = NSScreen.screens
+        let primary = screens.first(where: { $0.frame.origin == .zero }) ?? screens.first
+        let primaryTop = primary?.frame.maxY ?? 956
+        var best: CGRect?
+        for entry in list {
+            guard let name = entry[kCGWindowName as String] as? String, names.contains(name) else { continue }
+            guard let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+                  let x = bounds["X"] as? Double, let y = bounds["Y"] as? Double,
+                  let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double else { continue }
+            let rect = CGRect(x: x, y: primaryTop - y - h, width: w, height: h)
+            guard Self.isSaneAnchorRect(rect),
+                  let host = Self.screen(containing: rect, in: screens),
+                  host.frame.contains(rect),
+                  rect.minY >= host.frame.maxY - 60 else { continue }
+            if best == nil || rect.maxX > best!.maxX { best = rect }
+        }
+        return best
+    }
+
+    /// Close on a click anywhere else. The global monitor catches clicks in
+    /// other apps, the local one covers our own windows.
+    private func installOutsideClickMonitor() {
+        guard outsideClickMonitor == nil else { return }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor in self?.dismissIfOutside() }
+        }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self else { return event }
+            if let window = event.window {
+                let className = String(describing: type(of: window))
+                if className.contains("Menu") { return event }
+                if window === self.panelHost?.window { return event }
+                if window === self.cardPanel { return event }
+                if window === self.item.button?.window { return event }
+            }
+            self.hidePanel()
+            return event
+        }
+    }
+
+    private func dismissIfOutside() {
+        guard let panel, panel.isVisible else { return }
+        let location = NSEvent.mouseLocation
+        if panel.frame.contains(location) { return }
+        if cardPanel?.frame.contains(location) == true { return }
+        if statusAnchorRect().contains(location) { return }
+        hidePanel()
+    }
+
+    private func removeOutsideClickMonitor() {
+        if let monitor = outsideClickMonitor { NSEvent.removeMonitor(monitor) }
+        outsideClickMonitor = nil
+        if let monitor = localClickMonitor { NSEvent.removeMonitor(monitor) }
+        localClickMonitor = nil
+    }
+
+    private func captureIfNeeded() {
+        guard let path = capturePath, let panelHost, let panel, panel.isVisible else { return }
+        let live = store.live
+        let status = store.connected ? "online" : "offline"
+        let signature = status + "|" + String(store.feed?.delayed ?? 0) + "|" + live.map(\.id).joined(separator: ",") + "|" + String(store.expanded.sorted().joined(separator: ",")) + "|" + String(store.openHint ?? "")
+        let height = panelHost.bounds.height
+        guard !didCapture ? store.feed != nil : (signature != lastSignature || height != lastCapturedHeight) else { return }
+        if height < 120 { return }
+        panelHost.layoutSubtreeIfNeeded()
+        let rep = panelHost.bitmapImageRepForCachingDisplay(in: panelHost.bounds)!
+        rep.size = panelHost.bounds.size
+        panelHost.cacheDisplay(in: panelHost.bounds, to: rep)
+        if let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: URL(fileURLWithPath: path))
+            lastSignature = signature
+            lastCapturedHeight = height
+            didCapture = true
+        }
+    }
+    private var lastCapturedHeight: CGFloat = 0
+}
+
+#if !CODEX_MONITOR_PLACEMENT_TESTS
+@main
+struct MonitorApp {
+    @MainActor private static var appDelegate: AppDelegate?
+
+    static func main() {
+        let arguments = CommandLine.arguments
+        if arguments.contains("--version") { print("Codex Monitor Menu 1.0.0"); return }
+        if arguments.contains("--snapshot") {
+            let path = arguments.drop(while: { $0 != "--snapshot" }).dropFirst().first ?? "-"
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                let row = try JSONDecoder().decode(TaskRow.self, from: data)
+                print("id=" + row.id + " | " + row.presentation(now: row.last ?? 0).phase)
+                exit(0)
+            } catch { fputs("invalid fixture\n", stderr); exit(1) }
+        }
+        if arguments.contains("--probe") {
+            let store = MonitorStore()
+            let deadline = Date().addingTimeInterval(4)
+            while (!store.connected && store.starting) || store.feed == nil {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+                if Date() >= deadline { break }
+            }
+            let p = store.presentation
+            print("status=" + p.title + " | live=" + String(store.live.count) + " projects=" + String(store.feed?.projects?.count ?? 0))
+            exit(store.connected ? 0 : 2)
+        }
+        if arguments.contains("--selftest") {
+            runSelfTest()
+            return
+        }
+        if arguments.contains("--render") || arguments.contains("--render-card") {
+            let cardMode = arguments.contains("--render-card")
+            let flag = cardMode ? "--render-card" : "--render"
+            let path = arguments.drop(while: { $0 != flag }).dropFirst().first ?? "preview.png"
+            let fixture = arguments.drop(while: { $0 != "--fixture" }).dropFirst().first
+            let expandedArgument = arguments.drop(while: { $0 != "--expanded" }).dropFirst().first
+            let expanded = Set((expandedArgument ?? "").split(separator: ",").map(String.init))
+            let cardRow = arguments.drop(while: { $0 != "--card" }).dropFirst().first
+            let app = NSApplication.shared
+            app.setActivationPolicy(.prohibited)
+            app.finishLaunching()
+            let render = PreviewRender(path: path, fixture: fixture, expanded: expanded, cardMode: cardMode, cardRowId: cardRow)
+            render.render()
+            exit(render.failed ? 1 : 0)
+        }
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        appDelegate = delegate
+        app.delegate = delegate
+        app.run()
+    }
+}
+#endif
+
+@MainActor private func runSelfTest() {
+    func fixture(_ name: String) -> MonitorFeed {
+        let url = URL(fileURLWithPath: "app/Tests/MonitorTests/fixtures/" + name + ".json")
+        return try! JSONDecoder().decode(MonitorFeed.self, from: Data(contentsOf: url))
+    }
+    func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+        if !condition() { fputs("selftest failed: \(message)\n", stderr); exit(1) }
+    }
+    let sample = fixture("three-running")
+    let store = MonitorStore.preview(sample)
+    check(store.live.count == 3, "three live rows")
+    check(store.shown.map(\.id).count == 3, "default shows all projects")
+    store.selectProject("p-trigger")
+    check(store.shown.map(\.id) == ["a2"], "official project id filters without relying on display name")
+    store.selectProject("p-unknown")
+    check(store.shown.isEmpty, "unknown project shows no unrelated work")
+    store.toggleExpanded("a2")
+    check(store.expanded == ["a2"], "toggle opens detail")
+    store.toggleExpanded("a2")
+    check(store.expanded.isEmpty, "toggle closes detail")
+    let mixed = MonitorStore.preview(fixture("mixed"))
+    check(mixed.live.count == 3, "quiet and unknown work remain visible")
+    check(mixed.live.filter { $0.kind == .working || $0.kind == .finishing }.count == 2, "quiet is not counted as active work")
+    let quietOnly = MonitorStore.preview(fixture("quiet"))
+    check(quietOnly.presentation.tone == .quiet, "quiet work is surfaced when nothing else is active")
+    let waiting = MonitorStore.preview(fixture("waiting"))
+    check(waiting.presentation.tone == .waiting, "waiting for user outranks active work")
+    let rec = MonitorStore.preview(fixture("recent-completed"))
+    check(rec.recent.map(\.id) == ["c1", "c4", "c2"], "recent completed sorted by end desc within 24h")
+    check(rec.live.count == 2, "running rows unaffected by recent section")
+    rec.selectProject("p-others")
+    check(rec.recentShown.map(\.id) == ["c1", "c4"], "recent respects project filter")
+    rec.selectProject("p-trigger")
+    check(rec.recentShown.map(\.id) == ["c2"], "recent filter isolates project")
+    let regressMixedJSON = #"{"id":"m1","title":"mixed","turns":[{"status":"interrupted","start":100,"end":104,"duration":4},{"status":"completed","start":50,"end":94,"duration":44}]}"#
+    let regressMixed = try! JSONDecoder().decode(TaskRow.self, from: Data(regressMixedJSON.utf8))
+    check(regressMixed.completedTurn?.status == "completed", "trailing abort does not override a completion")
+    check(regressMixed.completedTurn?.duration == 44, "uses completed turn duration not the abort")
+    let regressSideJSON = #"{"id":"s1","title":"side","attached":true,"turns":[{"status":"completed","start":50,"end":94,"duration":44}]}"#
+    let regressSide = try! JSONDecoder().decode(TaskRow.self, from: Data(regressSideJSON.utf8))
+    check(regressSide.isSide, "attached rows flagged as side")
+    check(MonitorRules.recentRows([regressSide], now: 200).map(\.id) == ["s1"], "side conversations included in recent")
+    print("selftest passed: filtering, expansion, status precedence, recent completed, completion precedence, and side distinction")
+    exit(0)
+}

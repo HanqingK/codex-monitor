@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.monitor-cache/
+app/.build/
+analysis/
+app/Resources/candidates/
+.DS_Store
+*.log

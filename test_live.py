@@ -1,0 +1,84 @@
+import datetime
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import live
+
+
+def stamp(t):
+    return datetime.datetime.fromtimestamp(t).isoformat().replace('+00:00', 'Z')
+
+
+def event(t, **q):
+    return json.dumps({'timestamp': stamp(t), 'type': 'response_item', 'payload': q})
+
+
+class TestMonitor(unittest.TestCase):
+    def test_estimate(self):
+        self.assertIsNone(live.forecast([], [70]*7 + [10]*20, 30))
+        self.assertTrue(live.forecast([80]*20, [80]*20 + [90]*50, 30)['same'])
+        self.assertEqual(live.forecast([390]*20, [390]*20 + [660]*80, 300)['mid'], 90)
+        self.assertIsNone(live.forecast([], [390]*11, 300))
+    @patch('live.time.time', return_value=1000)
+    def test_lifecycle(self, _):
+        import builtins; orig=print
+        def dbg(*a,**k): builtins.print(*(repr(x)[:500] for x in a),**k)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = sqlite3.connect(root/'state_5.sqlite')
+            self.addCleanup(db.close)
+            db.execute('attach ? as hist', (str(root/'thread_history_1.sqlite'),))
+            db.executescript('''
+            create table threads(id,cwd,name,title,model,created_at,attached_thread_parent_id,archived,thread_source,rollout_path,reasoning_effort,project_id);
+            create table projects(id text primary key,name text,position integer);
+            create table hist.thread_turns(thread_id,turn_id,status,started_at,completed_at,duration_ms,rollout_ordinal,rollout_byte_offset);
+            insert into threads values('a','/a','A','','m',1,null,0,'user','/no/file','high',null),
+             ('b','/b','B','','m',2,'a',0,'user','/no/file','high',null),
+             ('c','/a','C','','m',3,null,0,'user','/no/file','high',null),
+             ('d','/b','D','','m',4,null,0,'guardian_review','/no/file','high',null);
+            insert into hist.thread_turns values('a','t1','failed',10,20,10000,1,null),
+            ('a','t2','inProgress',50,null,null,2,null),('b','t3','inProgress',900,null,null,1,null),
+            ('c','t4','inProgress',200,null,null,1,null),('d','t5','inProgress',990,null,null,1,null);
+            ''')
+            sources = {}
+            def read():
+                return {r['id']: r for r in live.snapshot(root, sources=sources)['rows']}
+            rows = read()
+            self.assertEqual(set(rows), set('abcd'))
+            self.assertEqual(rows['a']['source'], 'user')
+            self.assertEqual(rows['d']['source'], 'guardian_review')
+            self.assertEqual(rows['a']['state'], 'unknown')  # no readable native log
+            self.assertTrue(rows['b']['attached'])
+            db.execute("update hist.thread_turns set status='completed',completed_at=1000 where thread_id='a' and turn_id='t2'")
+            db.commit()
+            self.assertNotIn('last', read()['a'])  # completed projection wins for history
+            p = root/'session.jsonl'
+            p.write_text(chr(10).join([
+                json.dumps({'timestamp': stamp(50), 'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 't2'}}),
+                event(51, type='custom_tool_call', name='exec', call_id='x', input='{}'),
+                event(52, type='custom_tool_call_output', call_id='x', output='done'),
+                event(60, type='message', role='assistant', phase='commentary', content=[{'type': 'output_text', 'text': 'agent is working'}])])+chr(10))
+            db.execute("update threads set rollout_path=? where id='a'", (str(p),))
+            db.execute("update hist.thread_turns set status='inProgress',completed_at=null where thread_id='a' and turn_id='t2'")
+            db.commit()
+            rows = read()
+
+            self.assertEqual(rows['a']['label'], '模型已发进度，等待下一步')
+            self.assertNotIn('operation', rows['a'])
+            with p.open('a') as f:
+                f.write(event(63, type='function_call', name='exec', call_id='y', arguments='{}')+chr(10))
+            rows = read()
+            self.assertEqual(rows['a']['operation']['id'], 'y')
+            self.assertIsNone(rows['a'].get('eta'))  # fixture has no completed historical samples
+            # Start marker outside the bounded tail must not produce a misleading state.
+            p.write_text('x' * 10 + '\n' + p.read_text())
+            rows = live.snapshot(root, sources={})['rows']
+            self.assertEqual(next(r for r in rows if r['id']=='a')['state'], 'unknown')
+
+
+if __name__ == '__main__':
+    unittest.main()

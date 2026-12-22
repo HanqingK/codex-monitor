@@ -1,0 +1,1090 @@
+import SwiftUI
+import AppKit
+import MonitorCore
+
+// The desktop panel borrows the calm of a native macOS popover and the scanability
+// of a menu-bar utility. Every state is carried by type, weight, and one accent.
+
+enum Palette {
+    static let primary = Color.primary
+    static let secondary = Color.primary.opacity(0.56)
+    static let tertiary = Color.primary.opacity(0.34)
+    static let stroke = Color.primary.opacity(0.085)
+    static let hover = Color.primary.opacity(0.045)
+    static let live = Color(red: 0.09, green: 0.52, blue: 0.34)
+    static let blue = Color(red: 0.16, green: 0.40, blue: 0.67)
+    static let amber = Color(red: 0.78, green: 0.40, blue: 0.08)
+    static let neutral = Color(red: 0.40, green: 0.44, blue: 0.42)
+}
+
+enum PanelMetrics {
+    static let width: CGFloat = 430
+    static let maxHeight: CGFloat = 720
+    static let headerHeight: CGFloat = 42
+    static let filterHeight: CGFloat = 34
+    static let recentHeaderHeight: CGFloat = 28
+    static let footerHeight: CGFloat = 32
+    static let noticeHeight: CGFloat = 30
+    static let arrowHeight: CGFloat = 9
+    static let cornerRadius: CGFloat = 12
+    static let chromeHeight: CGFloat = headerHeight + filterHeight + footerHeight + 3
+}
+
+struct DesktopPanel: View {
+    @ObservedObject var store: MonitorStore
+    let close: () -> Void
+    /// Measuring mode drops every height constraint so the content can report
+    /// its natural size; the live panel is then pinned to exact numbers.
+    let measuring: Bool
+    let panelHeight: CGFloat
+    let listHeight: CGFloat
+    @Environment(\.colorScheme) private var scheme
+
+    init(store: MonitorStore, close: @escaping () -> Void, measuring: Bool = false, panelHeight: CGFloat = 0, listHeight: CGFloat = 0) {
+        self.store = store
+        self.close = close
+        self.measuring = measuring
+        self.panelHeight = panelHeight
+        self.listHeight = listHeight
+    }
+
+    private var fixedHeight: CGFloat? { measuring ? nil : panelHeight }
+
+    /// Chrome that is on screen right now (notice included or not). The list must
+    /// take whatever is left of the pinned panel height, otherwise the rigid
+    /// header and footer get centred (top band) or pushed out (clipped footer)
+    /// whenever the window and the rendered content disagree by a few points.
+    private var liveChromeHeight: CGFloat {
+        PanelMetrics.chromeHeight + (showsOfflineNotice ? PanelMetrics.noticeHeight : 0)
+    }
+
+    private var liveListHeight: CGFloat {
+        max(0, panelHeight - liveChromeHeight)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topBar
+            Rectangle().fill(Palette.stroke).frame(height: 1)
+            if showsOfflineNotice { offlineNotice }
+            content
+            Rectangle().fill(Palette.stroke).frame(height: 1)
+            bottomBar
+        }
+        .frame(width: PanelMetrics.width)
+        .frame(height: fixedHeight, alignment: .top)
+        .clipped()
+        .preferredColorScheme(.light)
+        .onAppear { store.refresh() }
+    }
+
+    private var showsOfflineNotice: Bool { store.showsOfflineNotice }
+
+    // MARK: Header & footer
+
+    private var topBar: some View {
+        HStack(spacing: 9) {
+            AppMark(size: 25)
+            Text("Codex Monitor")
+                .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(Palette.primary)
+            Spacer()
+            Button(action: { store.refresh() }) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .help("刷新 · 每 3 秒自动同步")
+            .accessibilityLabel("立即刷新")
+            Menu {
+                Button("刷新", systemImage: "arrow.clockwise") { store.refresh() }
+                Divider()
+                Button("打开 Codex", systemImage: "arrow.up.forward.app", action: store.openCodex)
+                Divider()
+                Button("退出 Codex Monitor", systemImage: "power", role: .destructive, action: close)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Palette.secondary)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("更多")
+            .accessibilityLabel("更多")
+        }
+        .padding(.horizontal, 16)
+        .frame(height: PanelMetrics.headerHeight)
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 6) {
+            Circle().fill(store.connected ? Palette.live : Palette.amber).frame(width: 5, height: 5)
+            if let hint = store.openHint {
+                Text(hint).foregroundStyle(Palette.primary)
+            } else {
+                Text(store.connected ? "本机只读 · 每 3 秒同步" : (store.feed == nil ? "正在连接本机服务" : "连接中断 · 保留上次快照"))
+            }
+            Spacer()
+            Button("打开 Codex", action: store.openCodex)
+                .buttonStyle(.plain)
+                .foregroundStyle(Palette.secondary)
+                .help("打开 Codex 应用")
+        }
+        .font(.system(size: 10.5, weight: .regular))
+        .padding(.horizontal, 16)
+        .frame(height: PanelMetrics.footerHeight)
+    }
+
+    private var offlineNotice: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10))
+            Text(store.connected ? "数据更新延迟，以下可能不是最新状态" : "连接中断，以下快照仅供参考；计时暂停刷新。")
+            Spacer()
+        }
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(Palette.amber)
+        .padding(.horizontal, 16)
+        .frame(height: PanelMetrics.noticeHeight)
+        .background(Palette.amber.opacity(0.075))
+    }
+
+    // MARK: Running feed
+
+    @ViewBuilder private var content: some View {
+        if store.feed == nil && !store.connected {
+            statusPlaceholder(symbol: "wifi.exclamationmark", title: "正在连接本机服务", subtitle: "连接后自动显示活跃对话，无需刷新。")
+        } else if store.live.isEmpty && store.recentShown.isEmpty {
+            statusPlaceholder(symbol: store.connected ? "checkmark.circle" : "wifi.exclamationmark", title: store.connected ? "当前没有运行任务" : "连接中断", subtitle: store.connected ? "开始对话后，进度会自动出现在这里。" : "正在重试本机只读服务。")
+        } else {
+            feed
+        }
+    }
+
+    private func statusPlaceholder(symbol: String, title: String, subtitle: String) -> some View {
+        VStack(spacing: 7) {
+            Image(systemName: symbol)
+                .font(.system(size: 25, weight: .light))
+                .foregroundStyle(Palette.tertiary)
+            Text(title).font(.system(size: 13.5, weight: .medium)).foregroundStyle(Palette.primary)
+            Text(subtitle).font(.system(size: 11)).foregroundStyle(Palette.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.vertical, 32)
+    }
+
+    private var feed: some View {
+        VStack(spacing: 0) {
+            projectPicker
+            Rectangle().fill(Palette.stroke).frame(height: 1)
+            if measuring {
+                measuredRows
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) { rowContent }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 2)
+                }
+                .frame(height: liveListHeight)
+            }
+        }
+    }
+
+    private var measuredRows: some View {
+        VStack(spacing: 0) { rowContent }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 2)
+    }
+
+    @ViewBuilder private var rowContent: some View {
+        let rows = store.shown
+        if rows.isEmpty {
+            Text("此项目下没有运行任务。")
+                .font(.system(size: 12))
+                .foregroundStyle(Palette.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 28)
+        } else {
+            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                TaskRowView(row: row, now: store.displayNow, opening: store.openingId == row.id, expanded: store.expanded.contains(row.id), density: .dense, toggleExpanded: { store.toggleExpanded(row.id) }, open: { store.open(row) }, hoverChanged: { store.setHover(row.id, inside: $0) })
+                if index < rows.count - 1 { Rectangle().fill(Palette.stroke).frame(height: 1).padding(.leading, 25) }
+            }
+        }
+        let recent = store.recentShown
+        if !recent.isEmpty {
+            recentHeader(count: recent.count)
+            ForEach(Array(recent.enumerated()), id: \.element.id) { index, row in
+                CompletedRowView(row: row, now: store.displayNow, opening: store.openingId == row.id, open: { store.open(row) }, hoverChanged: { store.setHover(row.id, inside: $0) })
+                if index < recent.count - 1 { Rectangle().fill(Palette.stroke).frame(height: 1).padding(.leading, 25) }
+            }
+        }
+    }
+
+    private func recentHeader(count: Int) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Palette.live.opacity(0.8))
+            Text("最近完成")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Palette.secondary)
+            Spacer(minLength: 4)
+            Text("\(count) 个 · 近 24 小时")
+                .font(.system(size: 10.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Palette.tertiary)
+        }
+        .padding(.horizontal, 6)
+        .frame(height: PanelMetrics.recentHeaderHeight)
+        .padding(.top, 6)
+    }
+
+    private var projectPicker: some View {
+        let all = store.feed?.projects ?? []
+        let working = store.live.filter { $0.kind == .working || $0.kind == .finishing }.count
+        let waiting = store.live.filter { $0.kind == .waitingForYou }.count
+        let quiet = store.live.filter { $0.kind == .quiet || $0.kind == .other }.count
+        return HStack(spacing: 11) {
+            summaryDot(count: working, color: Palette.live, label: "运行中")
+            if waiting > 0 { summaryDot(count: waiting, color: Palette.amber, label: "等待你", accessibleLabel: "待你处理") }
+            if quiet > 0 { summaryDot(count: quiet, color: Palette.neutral, label: "待核实", accessibleLabel: "待核实") }
+            Spacer(minLength: 4)
+            Menu {
+                Button { store.filter = ProjectFilter.all } label: { filterOption("全部项目", ProjectFilter.all) }
+                Divider()
+                ForEach(all) { project in
+                    Button { store.filter = project.id } label: { filterOption(project.name, project.id) }
+                }
+                let none = MonitorRules.filtered(store.live, projectId: ProjectFilter.none).count
+                if none > 0 {
+                    Divider()
+                    Button { store.filter = ProjectFilter.none } label: { filterOption("未归入项目", ProjectFilter.none) }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "line.3.horizontal.decrease").font(.system(size: 9.5, weight: .medium))
+                    Text(filterName).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold)).foregroundStyle(Palette.secondary)
+                }
+                .foregroundStyle(Palette.primary)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("项目筛选 · " + filterName)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: PanelMetrics.filterHeight)
+    }
+
+    private func summaryDot(count: Int, color: Color, label: String, accessibleLabel: String? = nil) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(String(count)).font(.system(size: 11.5, weight: .semibold)).monospacedDigit()
+            Text(label).font(.system(size: 11, weight: .regular)).foregroundStyle(Palette.secondary)
+        }
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(String(count) + " 个任务" + (accessibleLabel ?? label))
+    }
+
+    private func filterOption(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(String(MonitorRules.filtered(store.live, projectId: value).count))
+        }
+    }
+
+    private var filterName: String {
+        if store.filter == ProjectFilter.all { return "全部项目" }
+        if store.filter == ProjectFilter.none { return "未归入项目" }
+        return store.feed?.projects?.first(where: { $0.id == store.filter })?.name ?? "全部项目"
+    }
+}
+
+// MARK: Materials and mark
+
+struct PanelSurface: View {
+    var body: some View {
+        ZStack {
+            Rectangle().fill(.regularMaterial)
+            LinearGradient(colors: [Color.white.opacity(0.22), Color.clear], startPoint: .top, endPoint: .bottom)
+        }
+    }
+}
+
+/// The app mark echoes the menu bar glyph: a soft graphite keycap and a fine
+/// pulse. Keeping it achromatic lets state colour stay information, not decor.
+struct AppMark: View {
+    let size: CGFloat
+    private static let icon: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png") else { return nil }
+        return NSImage(contentsOf: url)
+    }()
+    var body: some View {
+        Group {
+            if let icon = Self.icon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+            } else {
+                RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+                    .fill(Color(red: 0.105, green: 0.12, blue: 0.125))
+                    .overlay(Image(systemName: "waveform.path.ecg").font(.system(size: size * 0.46, weight: .medium)).foregroundStyle(.white))
+            }
+        }
+        .frame(width: size, height: size)
+        .shadow(color: .black.opacity(0.12), radius: 1.4, y: 0.7)
+        .accessibilityHidden(true)
+    }
+}
+
+struct PressableButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.55 : 1)
+    }
+}
+
+// MARK: Task row
+
+enum TaskRowDensity { case dense, comfortable }
+
+struct SideBadge: View {
+    var body: some View {
+        HStack(spacing: 2.5) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 7.5, weight: .semibold))
+            Text("侧边")
+                .font(.system(size: 9, weight: .semibold))
+        }
+        .foregroundStyle(Palette.blue)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 1)
+        .background(RoundedRectangle(cornerRadius: 3, style: .continuous).fill(Palette.blue.opacity(0.10)))
+        .fixedSize()
+        .help("侧边对话 · 从主对话分出")
+    }
+}
+
+struct TaskRowView: View {
+    let row: TaskRow
+    let now: Double
+    let opening: Bool
+    let expanded: Bool
+    let density: TaskRowDensity
+    let toggleExpanded: () -> Void
+    let open: () -> Void
+    let hoverChanged: (Bool) -> Void
+    @State private var hovering = false
+
+    private var model: TaskPresentation { row.presentation(now: now) }
+    private var accent: Color { RowStyle.accent(model) }
+
+    var body: some View {
+        let model = self.model
+        Group {
+            if density == .dense { denseBody(model) } else { comfortableBody(model) }
+        }
+        .padding(.vertical, density == .dense ? 7.5 : 12)
+        .padding(.horizontal, density == .dense ? 6 : 8)
+        .background(RoundedRectangle(cornerRadius: density == .dense ? 7 : 8, style: .continuous).fill(hovering ? Palette.hover : Color.clear))
+        .padding(.horizontal, density == .dense ? -6 : -8)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            hovering = inside
+            hoverChanged(inside)
+        }
+        .onTapGesture(perform: open)
+        .help(row.title)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText(model))
+        .accessibilityAction(named: "展开详情", toggleExpanded)
+        .accessibilityAction(named: "在 Codex 打开", open)
+    }
+
+    /// Three compact lines fit eight usual tasks at once: the identity and
+    /// title share the first line, live phase and its timer the second, and
+    /// elapsed / expected finish the third. Controls reveal on hover or focus.
+    private func denseBody(_ model: TaskPresentation) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Circle().fill(accent).frame(width: 5, height: 5)
+                Text(row.displayProject)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                if row.isSubtask { subtaskBadge }
+                if row.isSide { SideBadge() }
+                Text(row.title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Palette.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if hovering || expanded { controls(compact: true) }
+            }
+            densePhase
+            denseTiming
+            if expanded { details }
+        }
+    }
+
+    private func comfortableBody(_ model: TaskPresentation) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            heading
+            title
+            phase
+            timing
+            if expanded { details }
+        }
+    }
+
+    private var densePhase: some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon(for: model))
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(accent)
+                .frame(width: 12)
+            Text(row.phaseSummary(now: now))
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Palette.primary.opacity(0.88))
+                .lineLimit(1)
+            Text(MonitorRules.compactDuration(row.phaseElapsed(now: now)))
+                .font(.system(size: 10, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(accent)
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 4)
+    }
+
+    private var denseTiming: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            HStack(spacing: 4) {
+                Image(systemName: "clock").font(.system(size: 9, weight: .regular)).foregroundStyle(Palette.tertiary)
+                Text("已运行 " + MonitorRules.compactDuration(row.elapsed(now: now))).foregroundStyle(Palette.secondary)
+            }
+            Spacer(minLength: 8)
+            if let summary = row.etaSummary(now: now) {
+                HStack(spacing: 4) {
+                    Text("预计").foregroundStyle(Palette.secondary)
+                    Text(summary).foregroundStyle(Palette.primary.opacity(0.82))
+                }
+                .help("历史" + (row.eta?.same == true ? "同项目" : "跨项目") + " " + String(row.eta?.n ?? 0) + " 条 · 中位估计与中间 50% 区间，仅供参考")
+            } else {
+                Text(row.kind == .waitingForYou ? "等待处理" : row.kind == .quiet ? "暂不估算" : row.kind == .finishing ? "正在收尾" : "暂不估算")
+                    .foregroundStyle(Palette.secondary)
+            }
+        }
+        .font(.system(size: 10.5, weight: .regular))
+        .monospacedDigit()
+        .lineLimit(1)
+        .padding(.top, 3.5)
+    }
+
+    private func controls(compact: Bool) -> some View {
+        HStack(spacing: compact ? 1 : 0) {
+            Button(action: toggleExpanded) {
+                HStack(spacing: 3) {
+                    if !compact { Text(expanded ? "收起" : "详情").font(.system(size: 10.5, weight: .regular)) }
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 8, weight: .semibold))
+                }
+                .foregroundStyle(Palette.secondary)
+                .frame(minWidth: 20, minHeight: 22)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .help(expanded ? "收起任务详情" : "查看开始时间、阶段依据和预计区间")
+            .accessibilityLabel((expanded ? "收起" : "展开") + "任务详情")
+            .accessibilityValue(expanded ? "已展开" : "已折叠")
+            if row.canOpenInCodex {
+                Button(action: open) {
+                    HStack(spacing: 3) {
+                        if opening { ProgressView().controlSize(.mini).frame(width: 9, height: 9) }
+                        Text(opening ? "打开中" : "打开").font(.system(size: 10.5, weight: .medium))
+                        Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .semibold))
+                    }
+                    .foregroundStyle(Palette.primary.opacity(0.80))
+                    .padding(.horizontal, 5)
+                    .frame(height: 22)
+                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Palette.hover))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .disabled(opening)
+                .help("在官方 Codex 打开这条对话")
+                .accessibilityLabel("在 Codex 打开 " + row.title)
+            }
+        }
+    }
+
+    private var heading: some View {
+        HStack(spacing: 6) {
+            Circle().fill(accent).frame(width: 6, height: 6)
+            Text(row.displayProject)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Palette.secondary)
+                .lineLimit(1)
+            if row.isSubtask { subtaskBadge }
+            if row.isSide { SideBadge() }
+            Spacer(minLength: 8)
+            controls(compact: false)
+        }
+    }
+
+    private var subtaskBadge: some View {
+        Text("子任务")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(Palette.secondary)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 3, style: .continuous).fill(Palette.hover))
+            .fixedSize()
+    }
+
+    private var title: some View {
+        Text(row.title)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(Palette.primary)
+            .lineLimit(expanded ? 4 : 1)
+            .truncationMode(.tail)
+            .padding(.top, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var phase: some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon(for: model))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(accent)
+                .frame(width: 13)
+            Text(row.phaseSummary(now: now))
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(Palette.primary.opacity(0.88))
+                .lineLimit(1)
+            Text(MonitorRules.compactDuration(row.phaseElapsed(now: now)))
+                .font(.system(size: 10.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(accent)
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 6)
+    }
+
+    private func icon(for model: TaskPresentation) -> String { RowStyle.icon(model, row) }
+
+    private var timing: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            HStack(spacing: 4) {
+                Image(systemName: "clock").font(.system(size: 10, weight: .regular)).foregroundStyle(Palette.tertiary)
+                Text("已运行 " + MonitorRules.compactDuration(row.elapsed(now: now)))
+                    .foregroundStyle(Palette.secondary)
+            }
+            Spacer(minLength: 8)
+            if let summary = row.etaSummary(now: now) {
+                HStack(spacing: 4) {
+                    Text("预计").foregroundStyle(Palette.secondary)
+                    Text(summary).foregroundStyle(Palette.primary.opacity(0.82))
+                }
+                .help("历史" + (row.eta?.same == true ? "同项目" : "跨项目") + " " + String(row.eta?.n ?? 0) + " 条 · 中位估计与中间 50% 区间，仅供参考")
+            } else {
+                Text(row.kind == .waitingForYou ? "等待处理" : row.kind == .quiet ? "暂不估算" : row.kind == .finishing ? "正在收尾" : "暂不估算")
+                    .foregroundStyle(Palette.secondary)
+            }
+        }
+        .font(.system(size: 11, weight: .regular))
+        .monospacedDigit()
+        .lineLimit(1)
+        .padding(.top, 6)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Rectangle().fill(Palette.stroke).frame(height: 1).padding(.vertical, 4)
+            detailLine("阶段说明", model.detail)
+            if let operation = row.operation, let name = operation.name?.nonempty {
+                detailLine("当前调用", name + (operation.target?.nonempty.map { " · " + $0 } ?? ""))
+            }
+            if let start = row.startTime { detailLine("开始时间", startText(start)) }
+            if let stageHint = row.stage?.hint?.nonempty { detailLine("计时口径", stageHint) }
+            if let eta = row.eta, let range = row.etaRange(now: now) {
+                detailLine("预估依据", (eta.same ? "同项目" : "跨项目") + " " + String(eta.n) + " 个已完成轮次 · 结束区间 " + MonitorRules.timeRange(range) + " · 仅供参考")
+            }
+            if let note = row.displayNote { detailLine("最近进度", note) }
+            if let model = row.model?.nonempty {
+                let short = model.split(separator: "/").last.map(String.init) ?? model
+                detailLine("模型", short + (row.effort?.nonempty.map { " · " + $0 } ?? ""))
+            }
+        }
+        .padding(.top, 2)
+        .onTapGesture {} // selecting detail text should not launch Codex
+        .accessibilityElement(children: .combine)
+    }
+
+    private func detailLine(_ label: String, _ value: String) -> some View { DetailLine(label: label, value: value) }
+
+    private func startText(_ start: Double) -> String { RowStyle.startText(start) }
+
+    private func accessibilityText(_ model: TaskPresentation) -> String {
+        var values = [model.heading + "，" + row.title, row.phaseSummary(now: now) + "，当前阶段 " + MonitorRules.compactDuration(row.phaseElapsed(now: now)), "已运行 " + MonitorRules.compactDuration(row.elapsed(now: now))]
+        if let summary = row.etaSummary(now: now) { values.append("预计还需 " + summary + "，仅供参考") } else { values.append("暂不估算剩余时间") }
+        values.append(model.detail)
+        return values.joined(separator: "。")
+    }
+}
+
+// MARK: Completed row
+
+/// A lighter two-line row for conversations that finished inside the window.
+/// Identity and title on top, completion recency and duration below, with the
+/// jump action revealed on hover just like a live row. Split into small
+/// sub-views so the SwiftUI type-checker stays fast.
+struct CompletedRowView: View {
+    let row: TaskRow
+    let now: Double
+    let opening: Bool
+    let open: () -> Void
+    let hoverChanged: (Bool) -> Void
+    @State private var hovering = false
+
+    private var status: String? { row.completedTurn?.status }
+    private var accent: Color { RowStyle.completedAccent(status) }
+    private var ago: String { MonitorRules.agoText(now - (row.completedEnd ?? now)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            identityLine
+            metaLine
+        }
+        .padding(.vertical, 6.5)
+        .padding(.horizontal, 6)
+        .background(rowBackground)
+        .padding(.horizontal, -6)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            hovering = inside
+            hoverChanged(inside)
+        }
+        .onTapGesture(perform: open)
+        .help(row.title)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText)
+        .accessibilityAction(named: "在 Codex 打开", open)
+    }
+
+    private var rowBackground: some View {
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .fill(hovering ? Palette.hover : Color.clear)
+    }
+
+    private var accessibilityText: String {
+        (row.isSide ? "侧边对话，" : "") + row.displayProject + "，" + row.title + "，" + MonitorRules.outcomeText(status) + "，" + ago + "完成"
+    }
+
+    private var identityLine: some View {
+        HStack(spacing: 6) {
+            Circle().fill(accent.opacity(0.85)).frame(width: 5, height: 5)
+            Text(row.displayProject)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(Palette.secondary)
+                .lineLimit(1)
+            if row.isSide { SideBadge() }
+            Text(row.title)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(Palette.primary.opacity(0.82))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if hovering { openButton }
+        }
+    }
+
+    private var metaLine: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(accent.opacity(0.85))
+                .frame(width: 12)
+            Text(ago + "完成")
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(Palette.secondary)
+            if let d = row.completedTurn?.duration, d > 0 {
+                Text("· 耗时 " + MonitorRules.compactDuration(d))
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(Palette.secondary)
+            }
+            Spacer(minLength: 8)
+            Text(MonitorRules.outcomeText(status))
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(accent.opacity(0.9))
+        }
+        .padding(.top, 3.5)
+    }
+
+    private var openButton: some View {
+        Button(action: open) {
+            HStack(spacing: 3) {
+                if opening { ProgressView().controlSize(.mini).frame(width: 9, height: 9) }
+                Text(opening ? "打开中" : "打开").font(.system(size: 10.5, weight: .medium))
+                Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundStyle(Palette.primary.opacity(0.80))
+            .padding(.horizontal, 5)
+            .frame(height: 22)
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Palette.hover))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .disabled(opening)
+        .help("在官方 Codex 打开这条对话")
+        .accessibilityLabel("在 Codex 打开 " + row.title)
+    }
+}
+
+// MARK: Hover card
+
+/// Row formatting shared by the inline detail block and the floating card, so
+/// the two cannot drift apart.
+enum RowStyle {
+    static func accent(_ model: TaskPresentation) -> Color {
+        switch model.accent {
+        case .normal: return Palette.live
+        case .waiting: return Palette.amber
+        case .quiet: return Palette.neutral
+        case .finishing: return Palette.blue
+        case .unknown: return Palette.neutral
+        }
+    }
+
+    static func icon(_ model: TaskPresentation, _ row: TaskRow) -> String {
+        switch model.kind {
+        case .waitingForYou: return "hand.raised.fill"
+        case .quiet: return "pause.fill"
+        case .finishing: return "ellipsis.bubble"
+        default: return row.operation == nil ? "brain" : "terminal.fill"
+        }
+    }
+
+    static func completedAccent(_ status: String?) -> Color {
+        switch status {
+        case "completed": return Palette.live
+        case "failed", "error": return Color(red: 0.72, green: 0.22, blue: 0.18)
+        case "interrupted", "cancelled", "canceled": return Palette.amber
+        default: return Palette.neutral
+        }
+    }
+
+    static func startText(_ start: Double) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = Calendar.current.isDateInToday(Date(timeIntervalSince1970: start)) ? "HH:mm:ss" : "M\u{6708}d\u{65e5} HH:mm"
+        return formatter.string(from: Date(timeIntervalSince1970: start))
+    }
+}
+
+/// One label/value pair, used by the inline detail block and by the card.
+struct DetailLine: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Palette.tertiary).frame(width: 48, alignment: .leading)
+            Text(value).font(.system(size: 11)).foregroundStyle(Palette.secondary).lineLimit(4).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+enum CardMetrics {
+    static let width: CGFloat = 320
+}
+
+/// Floating card for the row under the pointer. It repeats the facts of the
+/// inline detail block and adds the jump action, so the pointer never has to
+/// travel back to the row to open Codex.
+struct HoverCardView: View {
+    @ObservedObject var store: MonitorStore
+    let rowId: String
+
+    var body: some View {
+        if let row = store.live.first(where: { $0.id == rowId }) {
+            card(row)
+        } else if let row = store.recent.first(where: { $0.id == rowId }) {
+            completedCard(row)
+        } else {
+            Color.clear.frame(width: CardMetrics.width, height: 1)
+        }
+    }
+
+    private func completedCard(_ row: TaskRow) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            completedCardHeader(row)
+            completedCardTitle(row)
+            completedCardStatus(row)
+            Rectangle().fill(Palette.stroke).frame(height: 1).padding(.vertical, 9)
+            completedCardFacts(row)
+            Rectangle().fill(Palette.stroke).frame(height: 1).padding(.vertical, 9)
+            completedCardFooter(row)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .frame(width: CardMetrics.width, alignment: .leading)
+        .background(completedCardBackground)
+        .preferredColorScheme(.light)
+    }
+
+    private var completedCardBackground: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.regularMaterial)
+            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(LinearGradient(colors: [Color.white.opacity(0.22), Color.clear], startPoint: .top, endPoint: .bottom))
+            RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.black.opacity(0.10), lineWidth: 1)
+        }
+        .shadow(color: .black.opacity(0.20), radius: 14, y: 5)
+    }
+
+    private func completedCardHeader(_ row: TaskRow) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(RowStyle.completedAccent(row.completedTurn?.status)).frame(width: 5, height: 5)
+            Text(row.displayProject).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Palette.secondary).lineLimit(1)
+            if row.isSide { SideBadge() }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func completedCardTitle(_ row: TaskRow) -> some View {
+        Text(row.title)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Palette.primary)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 5)
+    }
+
+    private func completedCardStatus(_ row: TaskRow) -> some View {
+        let accent = RowStyle.completedAccent(row.completedTurn?.status)
+        let ago = MonitorRules.agoText(store.displayNow - (row.completedEnd ?? store.displayNow))
+        return HStack(spacing: 5) {
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 9.5, weight: .medium)).foregroundStyle(accent).frame(width: 12)
+            Text(MonitorRules.outcomeText(row.completedTurn?.status)).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Palette.primary.opacity(0.88)).lineLimit(1)
+            Text(ago + "完成").font(.system(size: 10, weight: .medium)).foregroundStyle(accent)
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 6)
+    }
+
+    private func completedCardFacts(_ row: TaskRow) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let start = row.completedTurn?.start { DetailLine(label: "开始时间", value: RowStyle.startText(start)) }
+            if let end = row.completedEnd { DetailLine(label: "结束时间", value: RowStyle.startText(end)) }
+            if let d = row.completedTurn?.duration, d > 0 { DetailLine(label: "耗时", value: MonitorRules.shortDuration(d)) }
+            if let modelName = row.model?.nonempty {
+                let short = modelName.split(separator: "/").last.map(String.init) ?? modelName
+                DetailLine(label: "模型", value: short + (row.effort?.nonempty.map { " · " + $0 } ?? ""))
+            }
+            if row.isSide { DetailLine(label: "对话类型", value: "侧边对话 · 从主对话分出的独立线程") }
+            if row.isSide, let path = row.projectPath?.nonempty { DetailLine(label: "工作目录", value: path) }
+            DetailLine(label: "说明", value: "本轮已结束，可在 Codex 中查看完整对话与结果。")
+        }
+    }
+
+    private func completedCardFooter(_ row: TaskRow) -> some View {
+        let ago = MonitorRules.agoText(store.displayNow - (row.completedEnd ?? store.displayNow))
+        return HStack(spacing: 8) {
+            Text(MonitorRules.outcomeText(row.completedTurn?.status) + " · " + ago).font(.system(size: 10.5)).foregroundStyle(Palette.secondary)
+            Spacer(minLength: 0)
+            if row.canOpenInCodex {
+                Button(action: { store.open(row) }) {
+                    HStack(spacing: 4) {
+                        if store.openingId == row.id { ProgressView().controlSize(.mini).frame(width: 9, height: 9) }
+                        Text(store.openingId == row.id ? "打开中" : "在 Codex 打开").font(.system(size: 11, weight: .medium))
+                        Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .semibold))
+                    }
+                    .foregroundStyle(Palette.primary.opacity(0.80))
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Palette.hover))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .disabled(store.openingId != nil)
+                .help("在官方 Codex 打开这条对话")
+            }
+        }
+    }
+
+    private func card(_ row: TaskRow) -> some View {
+        let now = store.displayNow
+        let model = row.presentation(now: now)
+        let accent = RowStyle.accent(model)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Circle().fill(accent).frame(width: 5, height: 5)
+                Text(row.displayProject).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Palette.secondary).lineLimit(1)
+                if row.isSide { SideBadge() }
+                if row.isSubtask { subtaskBadge }
+                if row.isSide { SideBadge() }
+                Spacer(minLength: 0)
+            }
+            Text(row.title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Palette.primary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 5)
+            HStack(spacing: 5) {
+                Image(systemName: RowStyle.icon(model, row)).font(.system(size: 9.5, weight: .medium)).foregroundStyle(accent).frame(width: 12)
+                Text(row.phaseSummary(now: now)).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Palette.primary.opacity(0.88)).lineLimit(1)
+                Text(MonitorRules.compactDuration(row.phaseElapsed(now: now))).font(.system(size: 10, weight: .medium)).monospacedDigit().foregroundStyle(accent)
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 6)
+            Rectangle().fill(Palette.stroke).frame(height: 1).padding(.vertical, 9)
+            VStack(alignment: .leading, spacing: 6) {
+                DetailLine(label: "阶段说明", value: model.detail)
+                if let operation = row.operation, let name = operation.name?.nonempty {
+                    DetailLine(label: "当前调用", value: name + (operation.target?.nonempty.map { " · " + $0 } ?? ""))
+                }
+                if let start = row.startTime { DetailLine(label: "开始时间", value: RowStyle.startText(start)) }
+                if let stageHint = row.stage?.hint?.nonempty { DetailLine(label: "计时口径", value: stageHint) }
+                if let eta = row.eta, let range = row.etaRange(now: now) {
+                    DetailLine(label: "预估依据", value: (eta.same ? "同项目" : "跨项目") + " " + String(eta.n) + " 个已完成轮次 · 结束区间 " + MonitorRules.timeRange(range) + " · 仅供参考")
+                }
+                if let note = row.displayNote { DetailLine(label: "最近进度", value: note) }
+                if let modelName = row.model?.nonempty {
+                    let short = modelName.split(separator: "/").last.map(String.init) ?? modelName
+                    DetailLine(label: "模型", value: short + (row.effort?.nonempty.map { " · " + $0 } ?? ""))
+                }
+            }
+            Rectangle().fill(Palette.stroke).frame(height: 1).padding(.vertical, 9)
+            HStack(spacing: 8) {
+                Text("已运行 " + MonitorRules.compactDuration(row.elapsed(now: now))).font(.system(size: 10.5)).foregroundStyle(Palette.secondary)
+                Spacer(minLength: 0)
+                if row.canOpenInCodex {
+                    Button(action: { store.open(row) }) {
+                        HStack(spacing: 4) {
+                            if store.openingId == row.id { ProgressView().controlSize(.mini).frame(width: 9, height: 9) }
+                            Text(store.openingId == row.id ? "打开中" : "在 Codex 打开").font(.system(size: 11, weight: .medium))
+                            Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .semibold))
+                        }
+                        .foregroundStyle(Palette.primary.opacity(0.80))
+                        .padding(.horizontal, 7)
+                        .frame(height: 24)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Palette.hover))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .disabled(store.openingId != nil)
+                    .help("在官方 Codex 打开这条对话")
+                } else {
+                    Text("子任务 · 由主对话驱动").font(.system(size: 10.5)).foregroundStyle(Palette.tertiary)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .frame(width: CardMetrics.width, alignment: .leading)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.regularMaterial)
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(LinearGradient(colors: [Color.white.opacity(0.22), Color.clear], startPoint: .top, endPoint: .bottom))
+                RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.black.opacity(0.10), lineWidth: 1)
+            }
+            .shadow(color: .black.opacity(0.20), radius: 14, y: 5)
+        )
+        .preferredColorScheme(.light)
+    }
+
+    private var subtaskBadge: some View {
+        Text("子任务")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(Palette.secondary)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 3, style: .continuous).fill(Palette.hover))
+            .fixedSize()
+    }
+}
+
+// MARK: Anchored panel chrome
+
+/// One shape for the rounded body and the pointer, so the material, the border
+/// and the arrow share a single fill. A native popover draws its own chrome
+/// and leaves a system band above the content whenever its window is taller
+/// than the content it hosts.
+struct PanelShape: Shape {
+    let arrowX: CGFloat
+    var arrowHeight: CGFloat = PanelMetrics.arrowHeight
+    var arrowHalfWidth: CGFloat = 8
+    var radius: CGFloat = PanelMetrics.cornerRadius
+
+    func path(in rect: CGRect) -> Path {
+        let bodyTop = rect.minY + arrowHeight
+        let body = CGRect(x: rect.minX, y: bodyTop, width: rect.width, height: max(0, rect.height - arrowHeight))
+        var path = Path()
+        path.move(to: CGPoint(x: arrowX, y: rect.minY))
+        path.addLine(to: CGPoint(x: arrowX - arrowHalfWidth, y: bodyTop + 1))
+        path.addLine(to: CGPoint(x: arrowX + arrowHalfWidth, y: bodyTop + 1))
+        path.closeSubpath()
+        path.addRoundedRect(in: body, cornerSize: CGSize(width: radius, height: radius))
+        return path
+    }
+}
+
+/// The window content: a pointer strip above the body, and the body itself
+/// pinned to the exact height the layout engine computed.
+struct AnchoredPanelView: View {
+    @ObservedObject var store: MonitorStore
+    let close: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Color.clear.frame(height: PanelMetrics.arrowHeight)
+            DesktopPanel(store: store, close: close, measuring: false, panelHeight: store.panelHeight, listHeight: store.listHeight)
+        }
+        .frame(width: PanelMetrics.width, height: store.panelHeight + PanelMetrics.arrowHeight, alignment: .top)
+        .background(
+            ZStack {
+                PanelShape(arrowX: store.arrowX).fill(.regularMaterial)
+                PanelShape(arrowX: store.arrowX).fill(LinearGradient(colors: [Color.white.opacity(0.22), Color.clear], startPoint: .top, endPoint: .bottom))
+                PanelShape(arrowX: store.arrowX).stroke(Color.black.opacity(0.10), lineWidth: 1)
+            }
+            .shadow(color: .black.opacity(0.20), radius: 14, y: 5)
+        )
+    }
+}
+
+/// Measures the panel content off screen and turns it into the two numbers the
+/// window needs: the body height and the height the task list may use.
+@MainActor
+enum PanelLayoutEngine {
+    static func naturalHeight(store: MonitorStore) -> CGFloat {
+        let controller = NSHostingController(rootView: DesktopPanel(store: store, close: {}, measuring: true))
+        let view = controller.view
+        view.frame = NSRect(x: 0, y: 0, width: PanelMetrics.width, height: 200)
+        view.layoutSubtreeIfNeeded()
+        var fitted = view.fittingSize.height
+        view.frame = NSRect(x: 0, y: 0, width: PanelMetrics.width, height: max(fitted, 100))
+        view.layoutSubtreeIfNeeded()
+        fitted = view.fittingSize.height
+        let chrome = PanelMetrics.chromeHeight + (store.showsOfflineNotice ? PanelMetrics.noticeHeight : 0)
+        let height = fitted.isFinite && fitted > chrome ? min(fitted, 3000) : chrome + 60
+        NSLog("panel natural height: fitted=\(fitted) chrome=\(chrome)")
+        return height
+    }
+
+    static func layout(store: MonitorStore, maxHeight: CGFloat) -> (panel: CGFloat, list: CGFloat) {
+        let chrome = PanelMetrics.chromeHeight + (store.showsOfflineNotice ? PanelMetrics.noticeHeight : 0)
+        let natural = naturalHeight(store: store)
+        let listNatural = max(0, natural - chrome)
+        let screenHeight = NSScreen.main?.visibleFrame.height ?? 800
+        let cap = max(300, min(maxHeight, screenHeight - 40))
+        let list = min(listNatural, max(120, cap - chrome))
+        return (chrome + list, list)
+    }
+}
