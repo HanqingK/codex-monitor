@@ -7,4 +7,7 @@ if ! curl -fsS --max-time 1 http://127.0.0.1:8765/api >/dev/null 2>&1; then
 fi
 app="/Applications/Codex Monitor.app"
 if [ ! -d "$app" ]; then app="$root/app/.build/release/CodexMonitorMenu.app"; fi
+if pgrep -x CodexMonitorMenu >/dev/null 2>&1; then
+  exit 0
+fi
 open -n "$app"
