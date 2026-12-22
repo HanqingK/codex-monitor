@@ -11,10 +11,10 @@ enum Palette {
     static let tertiary = Color.primary.opacity(0.34)
     static let stroke = Color.primary.opacity(0.085)
     static let hover = Color.primary.opacity(0.045)
-    static let live = Color(red: 0.09, green: 0.52, blue: 0.34)
+    static let live = Color(red: 0.10, green: 0.50, blue: 0.84)
     static let blue = Color(red: 0.16, green: 0.40, blue: 0.67)
     static let amber = Color(red: 0.78, green: 0.40, blue: 0.08)
-    static let neutral = Color(red: 0.40, green: 0.44, blue: 0.42)
+    static let neutral = Color(red: 0.40, green: 0.44, blue: 0.50)
 }
 
 enum PanelMetrics {
