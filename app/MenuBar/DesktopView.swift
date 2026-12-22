@@ -6,16 +6,30 @@ import MonitorCore
 // of a menu-bar utility. Every state is carried by type, weight, and one accent.
 
 enum Palette {
-    static let primary = Color.primary
-    static let secondary = Color.primary.opacity(0.56)
-    static let tertiary = Color.primary.opacity(0.34)
-    static let stroke = Color.primary.opacity(0.085)
-    static let hover = Color.primary.opacity(0.045)
-    static let live = Color(red: 0.10, green: 0.50, blue: 0.84)
-    static let blue = Color(red: 0.16, green: 0.40, blue: 0.67)
-    static let amber = Color(red: 0.78, green: 0.40, blue: 0.08)
-    static let neutral = Color(red: 0.40, green: 0.44, blue: 0.50)
-    static let success = Color(red: 0.12, green: 0.56, blue: 0.38)
+    static let primary = tint(0x152739, 0xF4F4FA)
+    static let secondary = tint(0x52667A, 0xBCC1D0)
+    static let tertiary = secondary
+    static let stroke = primary.opacity(0.10)
+    static let hover = primary.opacity(0.05)
+    static let live = tint(0x1862B3, 0xADA2FF)
+    static let blue = live
+    static let amber = tint(0x39567A, 0xFFBE87)
+    static let neutral = secondary
+    static let success = tint(0x1F8F61, 0x55D49A)
+    static let paper = tint(0xF8FBFF, 0x282A35)
+    static let top = tint(0xDFEDFF, 0x222038)
+    static let bottom = tint(0xEEF3FA, 0x161820)
+    static let failure = tint(0xB73830, 0xFF998F)
+
+    // Resolve mist and midnight colors against the window's current appearance.
+    private static func tint(_ mist: Int, _ midnight: Int) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let rgb = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? midnight : mist
+            return NSColor(srgbRed: CGFloat(rgb >> 16) / 255,
+                           green: CGFloat((rgb >> 8) & 255) / 255,
+                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        })
+    }
 }
 
 enum PanelMetrics {
@@ -41,7 +55,6 @@ struct DesktopPanel: View {
     let measuring: Bool
     let panelHeight: CGFloat
     let listHeight: CGFloat
-    @Environment(\.colorScheme) private var scheme
 
     init(store: MonitorStore, close: @escaping () -> Void, measuring: Bool = false, panelHeight: CGFloat = 0, listHeight: CGFloat = 0) {
         self.store = store
@@ -53,12 +66,16 @@ struct DesktopPanel: View {
 
     private var fixedHeight: CGFloat? { measuring ? nil : panelHeight }
 
+    private var accountSectionHeight: CGFloat {
+        AccountQuotaCard.height(for: store.account)
+    }
+
     /// Chrome that is on screen right now (notice included or not). The list must
     /// take whatever is left of the pinned panel height, otherwise the rigid
     /// header and footer get centred (top band) or pushed out (clipped footer)
     /// whenever the window and the rendered content disagree by a few points.
     private var liveChromeHeight: CGFloat {
-        PanelMetrics.chromeHeight + (showsOfflineNotice ? PanelMetrics.noticeHeight : 0)
+        PanelMetrics.chromeHeight + (showsOfflineNotice ? PanelMetrics.noticeHeight : 0) + accountSectionHeight
     }
 
     private var liveListHeight: CGFloat {
@@ -69,6 +86,8 @@ struct DesktopPanel: View {
         VStack(spacing: 0) {
             topBar
             Rectangle().fill(Palette.stroke).frame(height: 1)
+            accountCard
+            Rectangle().fill(Palette.stroke).frame(height: 1)
             if showsOfflineNotice { offlineNotice }
             content
             Rectangle().fill(Palette.stroke).frame(height: 1)
@@ -77,7 +96,6 @@ struct DesktopPanel: View {
         .frame(width: PanelMetrics.width)
         .frame(height: fixedHeight, alignment: .top)
         .clipped()
-        .preferredColorScheme(.light)
         .onAppear { store.refresh() }
     }
 
@@ -87,7 +105,7 @@ struct DesktopPanel: View {
 
     private var topBar: some View {
         HStack(spacing: 9) {
-            AppMark(size: 25)
+            Image(systemName: "terminal.fill").font(.system(size: 19, weight: .medium)).foregroundStyle(Palette.live)
             Text("Codex Monitor")
                 .font(.system(size: 14.5, weight: .semibold, design: .rounded))
                 .foregroundStyle(Palette.primary)
@@ -100,10 +118,20 @@ struct DesktopPanel: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(PressableButtonStyle())
-            .help("刷新 · 每 3 秒自动同步")
-            .accessibilityLabel("立即刷新")
+            .help("刷新任务 · 每 3 秒自动同步")
+            .accessibilityLabel("立即刷新任务")
             Menu {
-                Button("刷新", systemImage: "arrow.clockwise") { store.refresh() }
+                Menu("外观") {
+                    Picker("外观", selection: $store.look) {
+                        ForEach(PanelAppearance.allCases, id: \.self) { look in
+                            Text(look.title).tag(look)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                }
+                Divider()
+                Button("刷新", systemImage: "arrow.clockwise") { store.refresh(); store.refreshAccountNow() }
                 Divider()
                 Button("打开 Codex", systemImage: "arrow.up.forward.app", action: store.openCodex)
                 Divider()
@@ -139,7 +167,7 @@ struct DesktopPanel: View {
                 .foregroundStyle(Palette.secondary)
                 .help("打开 Codex 应用")
         }
-        .font(.system(size: 10.5, weight: .regular))
+        .font(.system(size: 11, weight: .regular))
         .padding(.horizontal, 16)
         .frame(height: PanelMetrics.footerHeight)
     }
@@ -155,6 +183,19 @@ struct DesktopPanel: View {
         .padding(.horizontal, 16)
         .frame(height: PanelMetrics.noticeHeight)
         .background(Palette.amber.opacity(0.075))
+    }
+
+    // MARK: Main ChatGPT account
+
+    /// Display the quota reported by Codex for this login. No local percentage
+    /// threshold is presented as an account restriction: only the backend's
+    /// explicit limit signal changes the usage wording and color.
+    private var accountCard: some View {
+        AccountQuotaCard(account: store.account, now: store.displayNow,
+                         loadingHint: store.connected ? nil : "等待本机服务",
+                         offline: store.account != nil && !store.connected,
+                         canRefresh: !store.freezePreview, refresh: { store.refreshAccountNow() })
+            .frame(height: accountSectionHeight, alignment: .top)
     }
 
     // MARK: Running feed
@@ -227,32 +268,13 @@ struct DesktopPanel: View {
             sectionHeader("待处理", icon: "flag.fill", count: store.pending.count, tone: .pending)
             SectionGroup(tone: .pending) {
                 historyRows(store.pendingShown, pending: true)
-                if store.pending.count > 3 {
-                    sectionDivider
-                    Button(store.pendingExpanded ? "收起待处理" : "展开其余 \(store.pending.count - 3) 条待处理") {
-                        store.pendingExpanded.toggle()
-                    }
-                    .buttonStyle(.plain).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.blue).padding(.vertical, 8)
-                }
             }
             .padding(.bottom, PanelMetrics.sectionSpacing)
         }
         if !store.history.isEmpty {
-            sectionHeader("最近完成", icon: "checkmark.circle.fill", count: store.history.count, tone: .history)
+            sectionHeader("最近完成", icon: "checkmark.circle.fill", count: store.visibleHistory.count, tone: .history)
             SectionGroup(tone: .history) {
                 historyRows(store.recentShown, pending: false)
-                if store.history.count > 5 {
-                    sectionDivider
-                    HStack(spacing: 18) {
-                        if store.recentLimit < store.history.count {
-                            Button("查看更多完成记录") { store.recentLimit += 10 }
-                        }
-                        if store.recentLimit > 5 {
-                            Button("收起") { store.recentLimit = 5 }
-                        }
-                    }
-                    .buttonStyle(.plain).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.blue).padding(.vertical, 9)
-                }
             }
         }
     }
@@ -284,14 +306,46 @@ struct DesktopPanel: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Palette.primary.opacity(0.88))
             Spacer()
-            Text("\(count) 条")
-                .font(.system(size: 10.5, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(Palette.secondary)
+            if tone == .history && store.hasClosed {
+                Toggle("含已关闭", isOn: $store.includeClosed)
+                    .toggleStyle(.checkbox).controlSize(.small)
+                    .fixedSize().help("包含已关闭的侧边对话")
+            }
+            if tone == .history {
+                pager($store.historyPage, pages: store.historyPages, title: title)
+            } else if tone == .pending {
+                pager($store.pendingPage, pages: store.pendingPages, title: title)
+            } else {
+                Text("\(count) 条")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Palette.secondary)
+            }
         }
         .padding(.horizontal, 7)
         .frame(height: PanelMetrics.recentHeaderHeight)
         .padding(.bottom, 4)
+    }
+
+    @ViewBuilder private func pager(_ page: Binding<Int>, pages: Int, title: String) -> some View {
+        if pages > 1 {
+            HStack(spacing: 2) {
+                Button { page.wrappedValue = max(0, page.wrappedValue - 1) } label: {
+                    Image(systemName: "chevron.left").frame(width: 24, height: 24).contentShape(Rectangle())
+                }
+                .disabled(page.wrappedValue == 0)
+                .accessibilityLabel(title + "上一页")
+                Text("\(page.wrappedValue + 1) / \(pages)").monospacedDigit()
+                Button { page.wrappedValue = min(pages - 1, page.wrappedValue + 1) } label: {
+                    Image(systemName: "chevron.right").frame(width: 24, height: 24).contentShape(Rectangle())
+                }
+                .disabled(page.wrappedValue >= pages - 1)
+                .accessibilityLabel(title + "下一页")
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Palette.secondary)
+        }
     }
 
     private var projectPicker: some View {
@@ -370,60 +424,188 @@ enum SectionTone {
     }
 }
 
+struct AccountQuotaCard: View {
+    let account: AccountSnapshot?
+    let now: Double
+    let loadingHint: String?
+    var offline: Bool = false
+    var canRefresh: Bool = false
+    var refresh: () -> Void = {}
+
+    static func height(for account: AccountSnapshot?) -> CGFloat {
+        guard let account, account.isReady else { return 66 }
+        return 40 + CGFloat(account.quota?.windows.count ?? 0) * 22
+    }
+
+    private var usageBlue: Color { Palette.live }
+    private var usageAmber: Color { Palette.amber }
+    private var usageRed: Color { Palette.failure }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let account, account.isReady, let identity = account.account, let limits = account.quota {
+                let stale = account.isStale || offline
+                header(identity, stale: stale, limited: limits.limited == true, refreshing: account.isRefreshing)
+                ForEach(Array(limits.windows.enumerated()), id: \.offset) { _, window in
+                    row(window, limited: limits.limited == true, stale: stale)
+                }
+            } else {
+                message
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("ChatGPT 主账号")
+    }
+
+    private var refreshButton: some View {
+        Button(action: refresh) {
+            if account?.isRefreshing == true {
+                ProgressView().controlSize(.mini).frame(width: 20, height: 20)
+            } else {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(PressableButtonStyle())
+        .disabled(!canRefresh || account?.isRefreshing == true)
+        .help("刷新主账号额度")
+        .accessibilityLabel("刷新主账号额度")
+    }
+
+    private func header(_ identity: AccountIdentity, stale: Bool, limited: Bool, refreshing: Bool) -> some View {
+        HStack(alignment: .center, spacing: 7) {
+            Text(identity.email)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Palette.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            if stale {
+                Text("上次数据")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(usageAmber)
+                    .help(account?.message ?? "上次成功读取，刷新后将更新")
+            }
+            if limited {
+                Text("额度受限")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(usageRed)
+            }
+            if let plan = AccountRules.planName(identity.plan) {
+                Text(plan)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+            }
+            refreshButton
+        }
+        .frame(height: 20)
+    }
+
+    private func usageColor(_ level: QuotaUsageLevel) -> Color {
+        switch level {
+        case .low: return usageBlue
+        case .medium: return usageAmber
+        case .high: return usageRed
+        }
+    }
+
+    private func row(_ window: AccountQuotaWindow, limited: Bool, stale: Bool) -> some View {
+        let level = AccountRules.usageLevel(window.usedPercent)
+        return HStack(spacing: 7) {
+            Text(window.title)
+                .font(.system(size: 10.5))
+                .foregroundStyle(Palette.secondary)
+                .lineLimit(1)
+                .frame(width: 78, alignment: .leading)
+            Text("\(window.usedPercent)%")
+                .font(.system(size: 10.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Palette.primary)
+                .frame(width: 30, alignment: .trailing)
+            UsageProgressBar(percent: AccountRules.clampedPercent(window.usedPercent), color: usageColor(level), stale: stale)
+                .frame(height: 5)
+            Text(AccountRules.resetRemaining(resetsAt: window.resetsAt, now: now, stale: stale))
+                .font(.system(size: 10.5, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(Palette.secondary)
+                .frame(width: 57, alignment: .trailing)
+                .help(AccountRules.resetDateText(window.resetsAt))
+        }
+        .frame(height: 22)
+        .help(window.title + " · " + AccountRules.usageCaption(percent: window.usedPercent, limited: limited) + (stale ? " · 上次成功读取，可能已过期" : "") + " · " + AccountRules.resetDateText(window.resetsAt))
+    }
+
+    @ViewBuilder private var message: some View {
+        if let account {
+            if account.state == "signed_out" || account.state == "api_key" {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text("ChatGPT 主账号").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Palette.primary)
+                        Spacer(minLength: 4)
+                        refreshButton
+                    }
+                    Text(account.message ?? "当前账号不提供套餐额度").font(.system(size: 10.5)).foregroundStyle(Palette.secondary).lineLimit(2)
+                }
+            } else {
+                HStack(alignment: .center, spacing: 5) {
+                    Image(systemName: "exclamationmark.circle").font(.system(size: 11)).foregroundStyle(usageAmber)
+                    Text(account.message ?? "暂时无法读取主账号额度").font(.system(size: 10.5)).foregroundStyle(Palette.secondary).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    refreshButton
+                }
+                .help(account.message ?? "")
+            }
+        } else {
+            HStack(spacing: 6) {
+                Image(systemName: "person.crop.circle").font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                Text(loadingHint ?? "正在读取 ChatGPT 主账号额度…").font(.system(size: 10.5)).foregroundStyle(Palette.secondary)
+                Spacer(minLength: 4)
+                refreshButton
+            }
+        }
+    }
+}
+
+struct UsageProgressBar: View {
+    let percent: Double
+    let color: Color
+    let stale: Bool
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Palette.stroke)
+                Capsule().fill(color.opacity(stale ? 0.40 : 0.90))
+                    .frame(width: max(0, geo.size.width * percent / 100))
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(Int(percent))%")
+    }
+}
+
 struct SectionGroup<Content: View>: View {
     let tone: SectionTone
     @ViewBuilder let content: () -> Content
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: PanelMetrics.groupRadius, style: .continuous)
         VStack(spacing: 0, content: content)
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: PanelMetrics.groupRadius, style: .continuous)
-                    .fill(Color.primary.opacity(0.032))
+                shape.fill(Color.primary.opacity(0.032))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: PanelMetrics.groupRadius, style: .continuous)
-                    .stroke(tone.accent.opacity(0.15), lineWidth: 1)
+                shape.stroke(tone.accent.opacity(0.15), lineWidth: 1)
             )
-    }
-}
-
-// MARK: Materials and mark
-
-struct PanelSurface: View {
-    var body: some View {
-        ZStack {
-            Rectangle().fill(.thinMaterial)
-            LinearGradient(colors: [Color.white.opacity(0.10), Color.clear], startPoint: .top, endPoint: .bottom)
-        }
-    }
-}
-
-/// The app mark echoes the menu bar glyph: a soft graphite keycap and a fine
-/// pulse. Keeping it achromatic lets state colour stay information, not decor.
-struct AppMark: View {
-    let size: CGFloat
-    private static let icon: NSImage? = {
-        guard let url = Bundle.main.url(forResource: "AppIcon", withExtension: "png") else { return nil }
-        return NSImage(contentsOf: url)
-    }()
-    var body: some View {
-        Group {
-            if let icon = Self.icon {
-                Image(nsImage: icon)
-                    .resizable()
-                    .interpolation(.high)
-            } else {
-                RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-                    .fill(Color(red: 0.105, green: 0.12, blue: 0.125))
-                    .overlay(Image(systemName: "waveform.path.ecg").font(.system(size: size * 0.46, weight: .medium)).foregroundStyle(.white))
-            }
-        }
-        .frame(width: size, height: size)
-        .shadow(color: .black.opacity(0.12), radius: 1.4, y: 0.7)
-        .accessibilityHidden(true)
     }
 }
 
@@ -438,6 +620,7 @@ struct PressableButtonStyle: ButtonStyle {
 enum TaskRowDensity { case dense, comfortable }
 
 struct SideBadge: View {
+    var closed = false
     var body: some View {
         HStack(spacing: 2.5) {
             Image(systemName: "arrow.triangle.branch")
@@ -451,6 +634,15 @@ struct SideBadge: View {
         .background(RoundedRectangle(cornerRadius: 3, style: .continuous).fill(Palette.blue.opacity(0.10)))
         .fixedSize()
         .help("侧边对话 · 从主对话分出")
+        if closed {
+            Text("已关闭")
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(Palette.secondary)
+                .padding(.horizontal, 4).padding(.vertical, 1)
+                .background(RoundedRectangle(cornerRadius: 3).fill(Palette.hover))
+                .fixedSize()
+                .help("主对话中已没有这个侧边标签页")
+        }
     }
 }
 
@@ -496,18 +688,15 @@ struct TaskRowView: View {
     private func denseBody(_ model: TaskPresentation) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Circle().fill(accent).frame(width: 5, height: 5)
-                Text(row.displayProject)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Palette.secondary)
                 if row.isSubtask { subtaskBadge }
                 if row.isSide { SideBadge() }
                 Text(row.title)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Palette.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                Text(row.displayProject).font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 if hovering || expanded { controls(compact: true) }
             }
             densePhase
@@ -563,7 +752,7 @@ struct TaskRowView: View {
                     .foregroundStyle(Palette.secondary)
             }
         }
-        .font(.system(size: 10.5, weight: .regular))
+        .font(.system(size: 11, weight: .regular))
         .monospacedDigit()
         .lineLimit(1)
         .padding(.top, 3.5)
@@ -573,7 +762,7 @@ struct TaskRowView: View {
         HStack(spacing: compact ? 1 : 0) {
             Button(action: toggleExpanded) {
                 HStack(spacing: 3) {
-                    if !compact { Text(expanded ? "收起" : "详情").font(.system(size: 10.5, weight: .regular)) }
+                    if !compact { Text(expanded ? "收起" : "详情").font(.system(size: 11, weight: .regular)) }
                     Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 8, weight: .semibold))
                 }
                 .foregroundStyle(Palette.secondary)
@@ -588,7 +777,7 @@ struct TaskRowView: View {
                 Button(action: open) {
                     HStack(spacing: 3) {
                         if opening { ProgressView().controlSize(.mini).frame(width: 9, height: 9) }
-                        Text(opening ? "打开中" : "打开").font(.system(size: 10.5, weight: .medium))
+                        Text(opening ? "打开中" : "打开").font(.system(size: 11, weight: .medium))
                         Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .semibold))
                     }
                     .foregroundStyle(Palette.primary.opacity(0.80))
@@ -642,15 +831,15 @@ struct TaskRowView: View {
     private var phase: some View {
         HStack(spacing: 5) {
             Image(systemName: icon(for: model))
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(accent)
                 .frame(width: 13)
             Text(row.phaseSummary(now: now))
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Palette.primary.opacity(0.88))
                 .lineLimit(1)
             Text(MonitorRules.compactDuration(row.phaseElapsed(now: now)))
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .monospacedDigit()
                 .foregroundStyle(accent)
             Spacer(minLength: 0)
@@ -761,11 +950,11 @@ struct CompletedRowView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .opacity(flagged || hovering ? 1 : 0.5)
+            .opacity(flagged || hovering ? 1 : 0)
             .help(flagged ? "取消稍后处理" : "稍后处理")
             .accessibilityLabel(flagged ? "取消稍后处理" : "稍后处理")
         }
-        .padding(.vertical, 6.5)
+        .padding(.vertical, 5)
         .padding(.horizontal, 6)
         .background(rowBackground)
         .padding(.horizontal, -6)
@@ -782,20 +971,15 @@ struct CompletedRowView: View {
     }
 
     private var accessibilityText: String {
-        (row.isSide ? "侧边对话，" : "") + row.displayProject + "，" + row.title + "，" + MonitorRules.outcomeText(status) + "，" + ago + "完成"
+        (row.isSide ? "侧边对话，标签" + row.sideTabLabel + "，" : "") + row.displayProject + "，" + row.title + "，" + MonitorRules.outcomeText(status) + "，" + ago + "完成"
     }
 
     private var identityLine: some View {
         HStack(spacing: 6) {
-            Circle().fill(accent.opacity(0.85)).frame(width: 5, height: 5)
-            Text(row.displayProject)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(Palette.secondary)
-                .lineLimit(1)
-            if row.isSide { SideBadge() }
+            if row.isSide { SideBadge(closed: row.sideTabClosed) }
             Text(row.title)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Palette.primary.opacity(0.82))
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Palette.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -806,10 +990,7 @@ struct CompletedRowView: View {
 
     private var metaLine: some View {
         HStack(spacing: 5) {
-            Image(systemName: "checkmark.circle")
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(accent.opacity(0.85))
-                .frame(width: 12)
+            Text(row.displayProject + " ·").font(.system(size: 11, weight: .medium)).lineLimit(1).foregroundStyle(Palette.secondary)
             Text(ago + "完成")
                 .font(.system(size: 11, weight: .regular))
                 .foregroundStyle(Palette.secondary)
@@ -821,12 +1002,14 @@ struct CompletedRowView: View {
             Spacer(minLength: 8)
             if pending {
                 Text(flagged ? "稍后处理" : "未读")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(flagged ? Palette.amber : Palette.blue)
             }
-            Text(MonitorRules.outcomeText(status))
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(accent.opacity(0.9))
+            if status != "completed" {
+                Text(MonitorRules.outcomeText(status))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(accent)
+            }
         }
         .padding(.top, 3.5)
     }
@@ -874,7 +1057,7 @@ enum RowStyle {
     static func completedAccent(_ status: String?) -> Color {
         switch status {
         case "completed": return Palette.success
-        case "failed", "error": return Color(red: 0.72, green: 0.22, blue: 0.18)
+        case "failed", "error": return Palette.failure
         case "interrupted", "cancelled", "canceled": return Palette.amber
         default: return Palette.neutral
         }
@@ -895,7 +1078,7 @@ struct DetailLine: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Palette.tertiary).frame(width: 48, alignment: .leading)
+            Text(label).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.tertiary).frame(width: 48, alignment: .leading)
             Text(value).font(.system(size: 11)).foregroundStyle(Palette.secondary).lineLimit(4).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             Spacer(minLength: 0)
         }
@@ -936,24 +1119,21 @@ struct HoverCardView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 13)
         .frame(width: CardMetrics.width, alignment: .leading)
-        .background(completedCardBackground)
-        .preferredColorScheme(.light)
+        .background(cardBackground)
     }
 
-    private var completedCardBackground: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.regularMaterial)
-            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(LinearGradient(colors: [Color.white.opacity(0.10), Color.clear], startPoint: .top, endPoint: .bottom))
-            RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.black.opacity(0.10), lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.20), radius: 14, y: 5)
+    private var cardBackground: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return shape.fill(Palette.paper)
+            .overlay(shape.stroke(Palette.stroke))
+            .shadow(color: .black.opacity(0.20), radius: 14, y: 5)
     }
 
     private func completedCardHeader(_ row: TaskRow) -> some View {
         HStack(spacing: 6) {
             Circle().fill(RowStyle.completedAccent(row.completedTurn?.status)).frame(width: 5, height: 5)
-            Text(row.displayProject).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Palette.secondary).lineLimit(1)
-            if row.isSide { SideBadge() }
+            Text(row.displayProject).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.secondary).lineLimit(1)
+            if row.isSide { SideBadge(closed: row.sideTabClosed) }
             Spacer(minLength: 0)
         }
     }
@@ -988,35 +1168,46 @@ struct HoverCardView: View {
                 let short = modelName.split(separator: "/").last.map(String.init) ?? modelName
                 DetailLine(label: "模型", value: short + (row.effort?.nonempty.map { " · " + $0 } ?? ""))
             }
-            if row.isSide { DetailLine(label: "对话类型", value: "侧边对话 · 从主对话分出的独立线程") }
+            if row.isSide { DetailLine(label: "标签状态", value: row.sideTabLabel) }
             if row.isSide, let path = row.projectPath?.nonempty { DetailLine(label: "工作目录", value: path) }
-            DetailLine(label: "说明", value: "本轮已结束，可在 Codex 中查看完整对话与结果。")
+            DetailLine(label: "说明", value: row.isSide ? "“打开此对话”会单独打开侧边对话，不会恢复分屏。" : "本轮已结束，可在 Codex 中查看完整对话与结果。")
         }
     }
 
     private func completedCardFooter(_ row: TaskRow) -> some View {
         let ago = RowStyle.completionTime(row, now: store.displayNow)
         return HStack(spacing: 8) {
-            Text(MonitorRules.outcomeText(row.completedTurn?.status) + " · " + ago).font(.system(size: 10.5)).foregroundStyle(Palette.secondary)
-            Spacer(minLength: 0)
-            if row.canOpenInCodex {
-                Button(action: { store.open(row) }) {
-                    HStack(spacing: 4) {
-                        if store.openingId == row.id { ProgressView().controlSize(.mini).frame(width: 9, height: 9) }
-                        Text(store.openingId == row.id ? "打开中" : "在 Codex 打开").font(.system(size: 11, weight: .medium))
-                        Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .semibold))
-                    }
-                    .foregroundStyle(Palette.primary.opacity(0.80))
-                    .padding(.horizontal, 7)
-                    .frame(height: 24)
-                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Palette.hover))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PressableButtonStyle())
-                .disabled(store.openingId != nil)
-                .help("在官方 Codex 打开这条对话")
+            if !row.isSide {
+                Text(MonitorRules.outcomeText(row.completedTurn?.status) + " · " + ago).font(.system(size: 10.5)).foregroundStyle(Palette.secondary)
             }
+            Spacer(minLength: 0)
+            if row.canOpenInCodex { openActions(row) }
         }
+    }
+
+    @ViewBuilder private func openActions(_ row: TaskRow) -> some View {
+        if row.isSide, let parent = row.parentThreadId?.nonempty {
+            openButton("打开主对话", target: parent) { store.open(row, parent: true) }
+        }
+        openButton(row.isSide ? "打开此对话" : "在 Codex 打开", target: row.id) { store.open(row) }
+    }
+
+    private func openButton(_ title: String, target: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if store.openingId == target { ProgressView().controlSize(.mini).frame(width: 9, height: 9) }
+                Text(store.openingId == target ? "打开中" : title).font(.system(size: 11, weight: .medium))
+                Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundStyle(Palette.primary.opacity(0.80))
+            .padding(.horizontal, 7)
+            .frame(height: 24)
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Palette.hover))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .disabled(store.openingId != nil)
+        .help(title)
     }
 
     private func card(_ row: TaskRow) -> some View {
@@ -1026,10 +1217,9 @@ struct HoverCardView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Circle().fill(accent).frame(width: 5, height: 5)
-                Text(row.displayProject).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Palette.secondary).lineLimit(1)
+                Text(row.displayProject).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.secondary).lineLimit(1)
                 if row.isSide { SideBadge() }
                 if row.isSubtask { subtaskBadge }
-                if row.isSide { SideBadge() }
                 Spacer(minLength: 0)
             }
             Text(row.title)
@@ -1048,6 +1238,7 @@ struct HoverCardView: View {
             Rectangle().fill(Palette.stroke).frame(height: 1).padding(.vertical, 9)
             VStack(alignment: .leading, spacing: 6) {
                 DetailLine(label: "阶段说明", value: model.detail)
+                if row.isSide { DetailLine(label: "标签状态", value: row.sideTabLabel) }
                 if let operation = row.operation, let name = operation.name?.nonempty {
                     DetailLine(label: "当前调用", value: name + (operation.target?.nonempty.map { " · " + $0 } ?? ""))
                 }
@@ -1067,21 +1258,7 @@ struct HoverCardView: View {
                 Text("已运行 " + MonitorRules.compactDuration(row.elapsed(now: now))).font(.system(size: 10.5)).foregroundStyle(Palette.secondary)
                 Spacer(minLength: 0)
                 if row.canOpenInCodex {
-                    Button(action: { store.open(row) }) {
-                        HStack(spacing: 4) {
-                            if store.openingId == row.id { ProgressView().controlSize(.mini).frame(width: 9, height: 9) }
-                            Text(store.openingId == row.id ? "打开中" : "在 Codex 打开").font(.system(size: 11, weight: .medium))
-                            Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .semibold))
-                        }
-                        .foregroundStyle(Palette.primary.opacity(0.80))
-                        .padding(.horizontal, 7)
-                        .frame(height: 24)
-                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Palette.hover))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressableButtonStyle())
-                    .disabled(store.openingId != nil)
-                    .help("在官方 Codex 打开这条对话")
+                    openActions(row)
                 } else {
                     Text("子任务 · 由主对话驱动").font(.system(size: 10.5)).foregroundStyle(Palette.tertiary)
                 }
@@ -1090,15 +1267,7 @@ struct HoverCardView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 13)
         .frame(width: CardMetrics.width, alignment: .leading)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.regularMaterial)
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(LinearGradient(colors: [Color.white.opacity(0.10), Color.clear], startPoint: .top, endPoint: .bottom))
-                RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.black.opacity(0.10), lineWidth: 1)
-            }
-            .shadow(color: .black.opacity(0.20), radius: 14, y: 5)
-        )
-        .preferredColorScheme(.light)
+        .background(cardBackground)
     }
 
     private var subtaskBadge: some View {
@@ -1151,8 +1320,7 @@ struct AnchoredPanelView: View {
         .frame(width: PanelMetrics.width, height: store.panelHeight + PanelMetrics.arrowHeight, alignment: .top)
         .background(
             ZStack {
-                PanelShape(arrowX: store.arrowX).fill(.thinMaterial)
-                PanelShape(arrowX: store.arrowX).fill(LinearGradient(colors: [Color.white.opacity(0.10), Color.clear], startPoint: .top, endPoint: .bottom))
+                PanelShape(arrowX: store.arrowX).fill(LinearGradient(colors: [Palette.top, Palette.bottom], startPoint: .topLeading, endPoint: .bottomTrailing))
                 PanelShape(arrowX: store.arrowX).stroke(Color.black.opacity(0.10), lineWidth: 1)
             }
             .shadow(color: .black.opacity(0.20), radius: 14, y: 5)

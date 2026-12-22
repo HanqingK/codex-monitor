@@ -89,6 +89,28 @@ func check(_ a: Double,_ b: Double,_ eps: Double = 0.001) { expect(abs(a-b) <= e
     expect(unknownLive.rows[0].presentation(now: 100).accent == .unknown)
     let idle=try decoded(#"{"now":100,"version":3,"rows":[{"id":"x","title":"A","turns":[{"status":"failed"}]}]}"#)
     expect(MonitorRules.status(feed:idle,connected:true,starting:false,failedAttempts:0,now:100).title=="空闲")
+    // Account quota is an independent feed. Legacy task payloads remain valid
+    // without it, and a disconnected feed must not erase a usable quota view.
+    expect(f.account == nil)
+    let accountJSON = #"{"state":"ready","account":{"email":"k***@g***.com","plan":"plus"},"quota":{"limited":false,"windows":[{"slot":"primary","used_percent":90,"duration_minutes":300,"resets_at":1000},{"slot":"secondary","used_percent":50,"duration_minutes":10080,"resets_at":2000}]},"observed_at":940,"stale":false}"#
+    let account = try JSONDecoder().decode(AccountSnapshot.self, from: Data(accountJSON.utf8))
+    expect(account.isReady && !account.isStale)
+    expect(account.account?.email == "k***@g***.com" && account.account?.plan == "plus")
+    expect(account.quota?.limited == false && account.quota?.windows.map(\.usedPercent) == [90,50])
+    expect(account.quota?.windows.map(\.title) == ["5 小时额度","周额度"])
+    expect(AccountRules.usageLevel(89) == .medium && AccountRules.usageLevel(90) == .high)
+    expect(AccountRules.usageCaption(percent:90,limited:false) == "已用 90%")
+    expect(AccountRules.usageCaption(percent:90,limited:true).contains("额度限制"))
+    expect(AccountRules.planName("plus") == "Plus" && AccountRules.planName("unknown") == nil)
+    expect(AccountRules.resetRemaining(resetsAt:1000,now:970,stale:false) == "<1m")
+    expect(AccountRules.resetRemaining(resetsAt:1000,now:2000,stale:false) == "即将重置")
+    expect(AccountRules.resetRemaining(resetsAt:1000,now:2000,stale:true) == "等待确认")
+    expect(AccountRules.resetRemaining(resetsAt:nil,now:940,stale:false) == "重置未知")
+    let staleJSON = accountJSON.replacingOccurrences(of:#""stale":false"#,with:#""stale":true,"message":"官方 Codex 暂时无法读取当前账号额度""#)
+    let staleAccount = try JSONDecoder().decode(AccountSnapshot.self, from: Data(staleJSON.utf8))
+    expect(staleAccount.isReady && staleAccount.isStale && staleAccount.quota?.windows.first?.usedPercent == 90)
+    let missing = try JSONDecoder().decode(AccountSnapshot.self, from: Data(#"{"state":"signed_out","message":"未登录 ChatGPT，请在官方 Codex 登录"}"#.utf8))
+    expect(!missing.isReady && missing.account == nil && missing.quota == nil && missing.observedAt == nil)
     print("MonitorTests passed")
  }
 }

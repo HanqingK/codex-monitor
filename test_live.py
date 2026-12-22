@@ -53,6 +53,25 @@ class TestMonitor(unittest.TestCase):
             self.assertEqual(rows['d']['source'], 'guardian_review')
             self.assertEqual(rows['a']['state'], 'unknown')  # no readable native log
             self.assertTrue(rows['b']['attached'])
+            self.assertNotIn('side_tab_open', rows['b'])
+            state = sqlite3.connect(root/'.codex-global-state.sqlite')
+            self.addCleanup(state.close)
+            state.execute('create table settings(scope,key,value)')
+            state.execute("insert into settings values('atom','thread-tab-routes-v1:a',null)")
+            def layout(value):
+                state.execute('update settings set value=?', (json.dumps(value),))
+                state.commit()
+                return read()['b'].get('side_tab_open')
+            side = {'kind': 'local-side-chat', 'params': {'conversationId': 'b'}}
+            self.assertIs(layout({'version': 1, 'routes': [side]}), True)
+            self.assertIs(layout({'version': 1, 'routes': [{'kind': 'browser'}]}), False)
+            self.assertIs(layout({'version': 1, 'routes': []}), False)
+            for invalid in ({}, {'version': 2, 'routes': []},
+                            {'version': 1, 'routes': [{'kind':'local-side-chat'}]}):
+                self.assertIsNone(layout(invalid))
+            state.execute("update settings set value='broken'")
+            state.commit()
+            self.assertNotIn('side_tab_open', read()['b'])
             db.execute("update hist.thread_turns set status='completed',completed_at=1000 where thread_id='a' and turn_id='t2'")
             db.commit()
             self.assertNotIn('last', read()['a'])  # completed projection wins for history

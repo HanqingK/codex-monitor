@@ -249,6 +249,12 @@ const clock=s=>fmt(s).slice(-8);
 const latest=r=>r.turns[0]||{status:'unknown'};
 const running=r=>r.last!==undefined;
 const link=(r,cls='open-link',text='打开')=>'<a class="'+cls+'" href="codex://threads/'+encodeURIComponent(r.id)+'" aria-label="在 Codex 打开 '+esc(r.title)+'">'+esc(text)+icons.arrow+'</a>';
+const closedTab=r=>r.attached&&r.side_tab_open===false;
+function openActions(r){
+ if(!r.attached)return link(r,'open-link','在 Codex 打开');
+ const parent=r.parent_thread_id?link({id:r.parent_thread_id,title:'主对话'},'open-link','打开主对话'):'';
+ return '<div class="dialog-info">'+parent+link(r,'open-link','打开此对话')+'</div>';
+}
 const name=(r,cls)=>'<button class="'+cls+'" type="button" data-id="'+esc(r.id)+'" title="'+esc(r.title)+'">'+esc(r.title)+'</button>';
 const span=s=>s==null?'—':s<1?'不足 1 秒':(s>=3600?Math.floor(s/3600)+'时 ':'')+(s>=60?Math.floor(s%3600/60)+'分 ':'')+Math.floor(s%60)+'秒';
 const compact=s=>s<3600?Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'):Math.floor(s/3600)+'时'+Math.floor(s%3600/60)+'分';
@@ -297,7 +303,7 @@ function card(r){
    '<div class="task-foot"><div class="metric"><small>已运行</small><strong title="'+(t.start?fmt(t.start,true)+' 开始':'')+'">'+(t.start?compact(now-t.start):'—')+'</strong></div>'+eta+'<button type="button" class="task-expand" data-expand="'+esc(r.id)+'" aria-expanded="'+String(expanded.has(r.id))+'">'+String(expanded.has(r.id)?'收起':'展开')+'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button></div>'+
    '<div class="task-extra"><div class="extra-info"><b>阶段说明</b>　'+esc(r.quiet?'超过 6 分钟没有新活动，可能仍在排队或处理，需打开原对话确认。':(r.stage?.hint||r.label||'等待新的会话记录。'))+(r.detail?'<br><b>计时依据</b>　'+esc(r.detail):'')+(r.project_path?'<br><b>工作目录</b>　'+esc(r.project_path):'')+(t.start?'<br><b>开始时间</b>　'+fmt(t.start,true):'')+(e&&remaining>0?'<br><b>预计口径</b>　历史中位估计，结束范围为中间 50%，仅供参考。':'')+'</div></div></article>';
 }
-function projectKey(r){return r.project_id||'__none__'}function projectName(r){return r.project||'未归入项目'}function setProjects(selectedProject,allProjects,runningAll){
+function projectKey(r){return (r.attached&&r.parent_project?r.parent_project_id:r.project_id)||'__none__'}function projectName(r){return r.parent_project||r.project||'未归入项目'}function setProjects(selectedProject,allProjects,runningAll){
  const options='<option value="">全部项目 · '+allProjects.length+'</option>'+allProjects.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>').join('');
  for(const id of ['project','mobile-project']){const select=$(id);if(select.dataset.cache!==options){select.innerHTML=options;select.dataset.cache=options;}select.value=allProjects.some(p=>p.id===selectedProject)?selectedProject:'';}
  const palette=['#8ac9af','#e7ba78','#93b7ce','#e6a08e','#b5b0df','#d6c083','#84c5bf','#d8a8c2'];
@@ -312,7 +318,7 @@ function render(){
  $('overview').innerHTML=statTile('pulse','green','正在运行',activeWork,'个')+statTile('bell','amber','等待你处理',waiting,'个')+statTile('check','blue','今日已完成',doneToday.length,'个')+statTile('beaker','clay','今日平均耗时',avg==null?'—':span(avg));
  $('side-run').textContent=allRunning.length;$('side-total').textContent=mains.length;$('project-count').textContent=allProjects.length+' 个';
  const p=$('project').value;setProjects(p,allProjects,allRunning.length);const q=$('search').value.trim().toLowerCase();
- const base=rows.filter(r=>(!p||projectKey(r)===p)&&(r.title+' '+r.project+' '+r.project_path+' '+r.id).toLowerCase().includes(q));
+ const base=rows.filter(r=>(!p||projectKey(r)===p)&&(r.title+' '+projectName(r)+' '+r.project_path+' '+r.id).toLowerCase().includes(q));
  const attention=base.filter(r=>running(r)&&!r.quiet&&r.state==='attention').sort((a,b)=>latest(a).start-latest(b).start),active=base.filter(r=>running(r)&&!r.quiet&&r.state!=='attention').sort((a,b)=>latest(a).start-latest(b).start),quiet=base.filter(r=>running(r)&&r.quiet).sort((a,b)=>latest(a).start-latest(b).start),focusRows=attention.concat(active,quiet);
  document.title='('+allRunning.length+') Codex · 实时任务';
  $('focus').classList.toggle('on',!historyMode);$('history').classList.toggle('on',historyMode);
@@ -325,14 +331,14 @@ function render(){
  if(focusRows.length<allRunning.length){const temp=document.createElement('template');temp.innerHTML='<button id="reset" type="button">清除筛选，查看全部 '+allRunning.length+' 个运行任务</button>';fragment.appendChild(temp.content);}
  $('board').replaceChildren(fragment);
  let past=base.filter(r=>!running(r)&&r.turns.length).sort((a,b)=>(latest(b).end||latest(b).start)-(latest(a).end||latest(a).start));
- if(historyMode)past=past.filter(r=>!$('filter').value||latest(r).status===$('filter').value);else past=past.filter(r=>latest(r).end&&now-latest(r).end<=21600).slice(0,5);
+ if(historyMode)past=past.filter(r=>!$('filter').value||latest(r).status===$('filter').value);else past=past.filter(r=>!closedTab(r)&&latest(r).end&&now-latest(r).end<=21600).slice(0,5);
  $('heading').textContent=historyMode?'最后一轮结果 · '+past.length+' 个对话':'最近结束 · 6 小时内';$('filter').hidden=!historyMode;$('more').hidden=historyMode;$('past').hidden=!historyMode&&!past.length;
- $('list').innerHTML=past.map(r=>{const t=latest(r);return '<div class="row"><div class="row-main">'+name(r,'name')+'<small>'+esc(projectName(r))+(r.attached?' · 附属对话':'')+' · '+r.turns.length+' 轮</small></div><div>'+badge(t)+'</div><div class="row-time"><small>结束于</small><span>'+fmt(t.end)+'</span></div><div class="row-time"><small>本轮耗时</small><span>'+span(t.status==='inProgress'&&t.start?now-t.start:t.duration)+'</span></div>'+link(r,'row-open','')+'</div>';}).join('')||'<div class="empty"><strong>没有对应的历史对话</strong><p>可以调整筛选条件再看。</p></div>';
+ $('list').innerHTML=past.map(r=>{const t=latest(r);return '<div class="row"><div class="row-main">'+name(r,'name')+'<small>'+esc(projectName(r))+(closedTab(r)?' · 侧边 · 已关闭':r.attached?' · 侧边':'')+' · '+r.turns.length+' 轮</small></div><div>'+badge(t)+'</div><div class="row-time"><small>结束于</small><span>'+fmt(t.end)+'</span></div><div class="row-time"><small>本轮耗时</small><span>'+span(t.status==='inProgress'&&t.start?now-t.start:t.duration)+'</span></div>'+link(r,'row-open','')+'</div>';}).join('')||'<div class="empty"><strong>没有对应的历史对话</strong><p>可以调整筛选条件再看。</p></div>';
  if(selected)details();
 }
 function details(){
  const r=rows.find(r=>r.id===selected),d=$('detail');if(!r){if(d.open)d.close();return;}
- d.innerHTML='<div class="dialog-inner"><div class="dialog-head"><div><div class="eyebrow">Conversation · 对话记录</div><h2>'+esc(r.title)+'</h2></div><button id="close" type="button" aria-label="关闭">✕</button></div><div class="dialog-meta"><div class="dialog-info"><span>'+esc(title(r.project))+'</span><span>'+esc(r.model||'未知模型')+'</span><span>创建于 '+fmt(r.created,true)+'</span></div>'+link(r,'open-link','在 Codex 打开')+'</div><div class="table-wrap"><table><thead><tr><th>轮次结果</th><th>开始</th><th>结束</th><th>耗时</th></tr></thead><tbody>'+r.turns.map(t=>'<tr><td>'+badge(t)+'</td><td>'+fmt(t.start,true)+'</td><td>'+fmt(t.end,true)+'</td><td>'+span(t.status==='inProgress'&&t.start?now-t.start:t.duration)+'</td></tr>').join('')+'</tbody></table></div></div>';
+ d.innerHTML='<div class="dialog-inner"><div class="dialog-head"><div><div class="eyebrow">Conversation · 对话记录</div><h2>'+esc(r.title)+'</h2></div><button id="close" type="button" aria-label="关闭">✕</button></div><div class="dialog-meta"><div class="dialog-info"><span>'+esc(title(projectName(r)))+'</span>'+(r.attached?'<span>侧边标签 · '+(closedTab(r)?'已关闭':r.side_tab_open?'已保留':'未知')+'</span>':'')+'<span>'+esc(r.model||'未知模型')+'</span><span>创建于 '+fmt(r.created,true)+'</span></div>'+openActions(r)+'</div><div class="table-wrap"><table><thead><tr><th>轮次结果</th><th>开始</th><th>结束</th><th>耗时</th></tr></thead><tbody>'+r.turns.map(t=>'<tr><td>'+badge(t)+'</td><td>'+fmt(t.start,true)+'</td><td>'+fmt(t.end,true)+'</td><td>'+span(t.status==='inProgress'&&t.start?now-t.start:t.duration)+'</td></tr>').join('')+'</tbody></table></div></div>';
  $('close').onclick=()=>d.close();if(!d.open)d.showModal();
 }
 $('detail').onclose=()=>selected='';

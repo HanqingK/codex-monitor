@@ -8,15 +8,15 @@ mkdir -p app/.build/release
 # internal members); this only produces the interface on a clean checkout, where
 # a prior test.sh run hasn't left it behind.
 interface_dir=app/.build/release/Modules
-if [ ! -f "$interface_dir/MonitorCore.swiftmodule" ] || [ app/Core/MonitorCore.swift -nt "$interface_dir/MonitorCore.swiftmodule" ] || [ app/Core/TaskPresentation.swift -nt "$interface_dir/MonitorCore.swiftmodule" ]; then
+if [ ! -f "$interface_dir/MonitorCore.swiftmodule" ] || [ -n "$(find app/Core -name '*.swift' -newer "$interface_dir/MonitorCore.swiftmodule" -print -quit)" ]; then
   mkdir -p "$interface_dir"
   swiftc -emit-library -static -module-name MonitorCore \
     -emit-module-path "$interface_dir/MonitorCore.swiftmodule" \
-    app/Core/MonitorCore.swift app/Core/TaskPresentation.swift \
+    app/Core/MonitorCore.swift app/Core/TaskPresentation.swift app/Core/AccountQuota.swift \
     -o "$interface_dir/libMonitorCore.a"
 fi
 # link directly without dsymutil; dsymutil can hang while the GUI session is busy/locked
-swiftc -parse-as-library -O -module-name CodexMonitorMenu -I app/.build/release/Modules -I app/.build/release app/MenuBar/MenuBarApp.swift app/MenuBar/DesktopView.swift app/MenuBar/PreviewRender.swift app/Core/MonitorCore.swift app/Core/TaskPresentation.swift -o app/.build/release/CodexMonitorMenu
+swiftc -parse-as-library -O -module-name CodexMonitorMenu -I app/.build/release/Modules -I app/.build/release app/MenuBar/MenuBarApp.swift app/MenuBar/DesktopView.swift app/MenuBar/PreviewRender.swift app/Core/MonitorCore.swift app/Core/TaskPresentation.swift app/Core/AccountQuota.swift -o app/.build/release/CodexMonitorMenu
 bundle="app/.build/release/CodexMonitorMenu.app"
 rm -rf "$bundle"
 mkdir -p $bundle/Contents/MacOS $bundle/Contents/Resources

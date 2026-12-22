@@ -36,8 +36,10 @@ public struct TaskRow: Decodable, Identifiable {
     public let project: String?
     public let projectId: String?
     public let projectPath: String?
-    public let parentProject: String? = nil
-    public let parentThreadId: String? = nil
+    public let parentProjectId: String?
+    public let parentProject: String?
+    public let parentThreadId: String?
+    public let sideTabOpen: Bool?
     public let title: String
     public let model: String?
     public let effort: String?
@@ -64,12 +66,18 @@ public struct TaskRow: Decodable, Identifiable {
         case id, project, title, model, effort, attached, turns, last, state, quiet
         case projectId = "project_id"
         case projectPath = "project_path"
+        case parentProjectId = "parent_project_id"
         case parentProject = "parent_project"
         case parentThreadId = "parent_thread_id"
+        case sideTabOpen = "side_tab_open"
         case createdAt = "created"
         case phaseStart = "phase_start"
         case phaseAge = "phase_age"
         case label, detail, turnState, note, stage, operation, eta, attentionKind, source, unread
+    }
+
+    public var displayProjectId: String? {
+        isSide && parentProject?.nonempty != nil ? parentProjectId ?? projectId : projectId
     }
 
     public var displayProject: String {
@@ -84,6 +92,11 @@ public struct TaskRow: Decodable, Identifiable {
     }
     public var isSubtask: Bool { (source ?? "user") != "user" }
     public var isSide: Bool { attached ?? false }
+    public var sideTabClosed: Bool { isSide && sideTabOpen == false }
+    public var sideTabLabel: String {
+        guard let sideTabOpen else { return "未知" }
+        return sideTabOpen ? "已保留" : "已关闭"
+    }
     public var canOpenInCodex: Bool { !isSubtask }
     public var displayNote: String? { note?.nonempty }
     public var isLive: Bool { last != nil }
@@ -232,6 +245,9 @@ public struct MonitorFeed: Decodable {
     public let projects: [ProjectInfo]?
     public let delayed: Int?
     public let version: Int?
+    /// Only present in preview fixtures; the live quota comes from `/api/account`
+    /// so that its slower refresh never delays task updates.
+    public let account: AccountSnapshot?
 }
 
 public struct StatusPresentation: Equatable {
@@ -256,8 +272,8 @@ public enum MonitorRules {
 
     public static func filtered(_ rows: [TaskRow], projectId: String?) -> [TaskRow] {
         guard let projectId, !projectId.isEmpty else { return rows }
-        if projectId == ProjectFilter.none { return rows.filter { ($0.projectId ?? "").isEmpty } }
-        return rows.filter { $0.projectId == projectId }
+        if projectId == ProjectFilter.none { return rows.filter { ($0.displayProjectId ?? "").isEmpty } }
+        return rows.filter { $0.displayProjectId == projectId }
     }
 
     public static func recentRows(_ rows: [TaskRow], now: Double) -> [TaskRow] {

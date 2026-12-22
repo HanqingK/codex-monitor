@@ -1,0 +1,9 @@
+{
+  "now": 1800000000, "version": 3,
+  "rows": [
+    {"id":"closed","title":"澄清具体问题","attached":true,"parent_thread_id":"main","parent_project":"dataworks","project_id":"others","parent_project_id":"dataworks","side_tab_open":false,"unread":true,"project_path":"~/Documents/code/dataworks","model":"demo","turns":[{"status":"completed","start":1799998582,"end":1799998680,"duration":98}]},
+    {"id":"open","title":"保留的侧边标签","attached":true,"parent_thread_id":"main","side_tab_open":true,"turns":[{"status":"completed","end":1799998600}]},
+    {"id":"unknown","title":"没有标签配置","attached":true,"parent_thread_id":"other","turns":[{"status":"completed","end":1799998500}]},
+    {"id":"active","title":"运行中的侧边对话","attached":true,"parent_thread_id":"main","side_tab_open":false,"last":1799999998,"state":"working","turns":[{"status":"inProgress","start":1799999500}]}
+  ]
+}

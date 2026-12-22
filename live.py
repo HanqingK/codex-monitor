@@ -49,11 +49,47 @@ def context_root(root):
     return root/'sessions' if (root/'sessions').is_dir() else root
 
 
+def side_tabs(root):
+    """Map parent IDs to retained tabs. No valid layout means unknown, not closed."""
+    tabs = {}
+    prefix = 'thread-tab-routes-v1:'
+    try:
+        with closing(sqlite3.connect((root/'.codex-global-state.sqlite').as_uri()+'?mode=ro',
+                                     uri=True, timeout=0.1)) as db:
+            for key, value in db.execute(
+                    "select key,value from settings where scope='atom' and key glob ?", (prefix+'*',)):
+                try:
+                    layout = json.loads(value)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(layout, dict) or layout.get('version') != 1:
+                    continue
+                routes = layout.get('routes')
+                if not isinstance(routes, list):
+                    continue
+                ids = set()
+                for route in routes:
+                    if not isinstance(route, dict) or not route.get('kind'):
+                        break
+                    if route['kind'] == 'local-side-chat':
+                        params = route.get('params')
+                        uid = params.get('conversationId') if isinstance(params, dict) else None
+                        if not isinstance(uid, str) or not uid:
+                            break
+                        ids.add(uid)
+                else:
+                    tabs[key[len(prefix):]] = ids
+    except sqlite3.Error:
+        return {}
+    return tabs
+
+
 def snapshot(root=ROOT, sources=None):
     now=int(time.time())
     groups=defaultdict(list)
     rows={}
     definitions,memberships,projectless=load_projects(root)
+    tabs = side_tabs(root)
     with closing(sqlite3.connect((root/'state_5.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
         db.execute('attach ? as hist',((root/'thread_history_1.sqlite').as_uri()+'?mode=ro',))
         db.execute('pragma query_only=on')
@@ -80,6 +116,8 @@ def snapshot(root=ROOT, sources=None):
                            created=created,attached=bool(parent),parent_thread_id=parent or '',parent_project='',parent_project_id='',turns=[])
         for row in rows.values():
             par=row.get('parent_thread_id')
+            if par and par in tabs:
+                row['side_tab_open'] = row['id'] in tabs[par]
             if row['attached'] and par and par in rows:
                 row['parent_project']=rows[par]['project']
                 row['parent_project_id']=rows[par]['project_id']

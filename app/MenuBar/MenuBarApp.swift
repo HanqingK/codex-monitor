@@ -5,6 +5,26 @@ import SwiftUI
 // Native desktop host. A floating panel is the reliable primary entry, with a
 // compact NSStatusItem shortcut for roomy menu bars. Refreshing is read-only.
 
+enum PanelAppearance: String, CaseIterable {
+    case system, mist, midnight
+
+    var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .mist: return "雾蓝（浅色）"
+        case .midnight: return "午夜紫（深色）"
+        }
+    }
+
+    var appearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .mist: return NSAppearance(named: .aqua)
+        case .midnight: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 @MainActor
 final class MonitorStore: ObservableObject {
     @Published private(set) var feed: MonitorFeed? {
@@ -16,8 +36,7 @@ final class MonitorStore: ObservableObject {
     @Published var filter: String = ProjectFilter.all {
         didSet {
             guard oldValue != filter else { return }
-            recentLimit = 5
-            pendingExpanded = false
+            resetPages()
             rebuildHistory()
         }
     }
@@ -25,6 +44,11 @@ final class MonitorStore: ObservableObject {
     @Published private(set) var lastRefresh: Date?
     @Published private(set) var openingId: String?
     @Published private(set) var openHint: String?
+    @Published private(set) var account: AccountSnapshot?
+    private(set) var accountLoaded = false
+    private var accountRequestInFlight = false
+    private var accountRequested = false
+    private var accountTicks = 0
     @Published var expanded: Set<String> = []
     /// The row the pointer is resting on. The delegate turns it into the
     /// floating detail card that follows the pointer.
@@ -40,6 +64,7 @@ final class MonitorStore: ObservableObject {
 
     private var timer: Timer?
     private let endpoint = URL(string: "http://127.0.0.1:8765/api")!
+    private let accountEndpoint = URL(string: "http://127.0.0.1:8765/api/account")!
     private var requestInFlight = false
     private var tick = 0
     private var openHintTask: Task<Void, Never>?
@@ -47,6 +72,7 @@ final class MonitorStore: ObservableObject {
     init(autoRefresh: Bool = true, preferences: UserDefaults? = nil) {
         let defaults = preferences ?? (autoRefresh ? UserDefaults.standard : nil)
         self.defaults = defaults
+        self.look = PanelAppearance(rawValue: defaults?.string(forKey: "panelAppearance") ?? "") ?? .system
         self.flagged = Set(defaults?.stringArray(forKey: "followUpThreads") ?? [])
         self.unreadSince = defaults?.object(forKey: "unreadSince") as? Double
         // Tests build a store without starting a network request.
@@ -59,6 +85,9 @@ final class MonitorStore: ObservableObject {
                     self.displayNow = Date().timeIntervalSince1970
                     if let feed = self.feed { self.displayNow = max(self.displayNow, feed.now) }
                     self.tick += 1
+                    if self.accountRequested && !self.freezePreview && self.tick % 2 == 0 {
+                        self.refreshAccount()
+                    }
                     if MonitorStore.shouldPoll(tick: self.tick, connected: self.connected) {
                         self.refresh()
                     }
@@ -68,6 +97,7 @@ final class MonitorStore: ObservableObject {
     }
 
     func refresh() {
+        refreshAccount()
         guard !freezePreview, !requestInFlight else { return }
         requestInFlight = true
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 3)
@@ -82,6 +112,46 @@ final class MonitorStore: ObservableObject {
                 catch { return .failure(error) }
             }()
             Task { @MainActor [weak self] in self?.finish(result) }
+        }.resume()
+    }
+
+    /// The quota endpoint is local and returns its last snapshot immediately.
+    /// Automatic polling is throttled to two seconds here and 60 seconds in the
+    /// service, while the request only targets the loopback monitor itself.
+    func refreshAccount() {
+        guard !freezePreview, !accountRequestInFlight else { return }
+        accountRequested = true
+        accountRequestInFlight = true
+        var request = URLRequest(url: accountEndpoint, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 3)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            let next: AccountSnapshot? = {
+                guard error == nil, let response = response as? HTTPURLResponse, response.statusCode == 200, let data else { return nil }
+                return try? JSONDecoder().decode(AccountSnapshot.self, from: data)
+            }()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.accountRequestInFlight = false
+                if let next {
+                    self.account = next
+                    self.accountLoaded = true
+                }
+            }
+        }.resume()
+    }
+
+    func refreshAccountNow() {
+        guard !freezePreview else { return }
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:8765/account/refresh")!, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 3)
+        request.httpMethod = "POST"
+        request.setValue("account", forHTTPHeaderField: "X-Monitor")
+        request.setValue("http://127.0.0.1:8765", forHTTPHeaderField: "Origin")
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            Task { @MainActor [weak self] in
+                guard let self, error == nil, let response = response as? HTTPURLResponse, response.statusCode == 202,
+                      let data, let next = try? JSONDecoder().decode(AccountSnapshot.self, from: data) else { return }
+                self.account = next
+            }
         }.resume()
     }
 
@@ -116,17 +186,13 @@ final class MonitorStore: ObservableObject {
         }
     }
 
-    func open(_ row: TaskRow) {
+    func open(_ row: TaskRow, parent: Bool = false) {
         guard row.canOpenInCodex else { return }
         guard openingId == nil else { return }
-        openingId = row.id
+        guard let id = parent ? row.parentThreadId?.nonempty : row.id else { return }
+        openingId = id
         openHint = nil
         openHintTask?.cancel()
-        let primary = (row.isSide ? row.parentThreadId?.nonempty : nil) ?? row.id
-        postOpen(primary, row: row, allowFallback: primary != row.id)
-    }
-
-    private func postOpen(_ id: String, row: TaskRow, allowFallback: Bool) {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:8765/open/\(id)")!, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 6)
         request.httpMethod = "POST"
         request.setValue("open", forHTTPHeaderField: "X-Monitor")
@@ -138,8 +204,6 @@ final class MonitorStore: ObservableObject {
                 if error == nil, status == 204 {
                     self.openingId = nil
                     self.flash("已交给 Codex 打开")
-                } else if allowFallback {
-                    self.postOpen(row.id, row: row, allowFallback: false)
                 } else {
                     self.openingId = nil
                     self.flash("打开失败，请确认 Codex 客户端可用")
@@ -166,6 +230,7 @@ final class MonitorStore: ObservableObject {
     var freezePreview = false
     func loadPreview(_ sample: MonitorFeed, expanded: Set<String> = []) {
         feed = sample
+        account = sample.account
         connected = true
         starting = false
         displayNow = sample.now
@@ -186,6 +251,7 @@ final class MonitorStore: ObservableObject {
     static func preview(_ sample: MonitorFeed, expanded: Set<String> = []) -> MonitorStore {
         let store = MonitorStore(autoRefresh: false)
         store.feed = sample
+        store.account = sample.account
         store.connected = true
         store.starting = false
         store.displayNow = sample.now
@@ -203,13 +269,37 @@ final class MonitorStore: ObservableObject {
     private let defaults: UserDefaults?
     private var unreadSince: Double?
     @Published private(set) var flagged: Set<String>
-    @Published var pendingExpanded = false
-    @Published var recentLimit = 5
+    @Published var look: PanelAppearance {
+        didSet {
+            defaults?.set(look.rawValue, forKey: "panelAppearance")
+            onAppearanceChange?(look.appearance)
+        }
+    }
+    var onAppearanceChange: ((NSAppearance?) -> Void)?
+
+    @Published var pendingPage = 0
+    @Published var historyPage = 0
+    @Published var includeClosed = false {
+        didSet { historyPage = 0 }
+    }
     private(set) var recent: [TaskRow] = []
     private(set) var pending: [TaskRow] = []
     private(set) var history: [TaskRow] = []
-    var pendingShown: [TaskRow] { Array(pending.prefix(pendingExpanded ? pending.count : 3)) }
-    var recentShown: [TaskRow] { Array(history.prefix(recentLimit)) }
+    private var openHistory: [TaskRow] = []
+    var hasClosed: Bool { openHistory.count < history.count }
+    var visibleHistory: [TaskRow] { includeClosed ? history : openHistory }
+    private let pageSize = 8
+    var pendingPages: Int { pageCount(pending.count) }
+    var historyPages: Int { pageCount(visibleHistory.count) }
+    var pendingShown: [TaskRow] { Array(pending.dropFirst(pendingPage * pageSize).prefix(pageSize)) }
+    var recentShown: [TaskRow] { Array(visibleHistory.dropFirst(historyPage * pageSize).prefix(pageSize)) }
+
+    private func pageCount(_ count: Int) -> Int { max(1, (count + pageSize - 1) / pageSize) }
+
+    func resetPages() {
+        pendingPage = 0
+        includeClosed = false
+    }
 
     func toggleFlag(_ id: String) {
         if !flagged.insert(id).inserted { flagged.remove(id) }
@@ -233,13 +323,16 @@ final class MonitorStore: ObservableObject {
         for row in MonitorRules.filtered(recent, projectId: filter) {
             if flagged.contains(row.id) {
                 saved.append(row)
-            } else if row.unread == true && (row.completedEnd ?? 0) >= cutoff {
+            } else if !row.sideTabClosed && row.unread == true && (row.completedEnd ?? 0) >= cutoff {
                 unread.append(row)
             } else {
                 history.append(row)
             }
         }
         pending = saved + unread
+        openHistory = history.filter { !$0.sideTabClosed }
+        if pendingPage >= pendingPages { pendingPage = pendingPages - 1 }
+        if historyPage >= historyPages { historyPage = historyPages - 1 }
     }
 
     /// Everything whose change can alter what the panel renders or how tall it
@@ -262,6 +355,7 @@ final class MonitorStore: ObservableObject {
             fields.append(row.id)
             fields.append(row.title)
             fields.append(row.displayProject)
+            fields.append(row.sideTabLabel)
             fields.append(String(row.kind.rawValue))
             fields.append(row.statusText)
             fields.append(model.phase)
@@ -288,22 +382,38 @@ final class MonitorStore: ObservableObject {
             fields.append(row.id)
             fields.append(row.title)
             fields.append(row.displayProject)
+            fields.append(row.sideTabLabel)
             fields.append(row.completedTurn?.status ?? "")
             fields.append(String(row.completedEnd ?? 0))
             fields.append(String(row.completedTurn?.duration ?? 0))
             fields.append(openingId == row.id ? "opening" : "")
             parts.append(fields.joined(separator: "\u{1F}"))
         }
-        parts.append("pending:\(pending.count):\(pendingExpanded)")
-        parts.append("history:\(history.count):\(recentLimit)")
+        parts.append("pending:\(pending.count):\(pendingPage)")
+        parts.append("history:\(history.count):\(historyPage):\(includeClosed)")
         parts.append(filter)
         parts.append((feed?.projects ?? []).map { $0.name }.joined(separator: "\u{1E}"))
+        parts.append(accountLayoutSignature)
         parts.append(openHint ?? "")
         parts.append(expanded.sorted().joined(separator: ","))
         parts.append(showsOfflineNotice ? "notice" : "clean")
         parts.append(String(feed?.delayed ?? -1))
         parts.append(String(connected))
         return parts.joined(separator: "\u{1D}")
+    }
+
+    /// The card is measured by the layout engine, so update it when its values,
+    /// error text or refreshing indicator changes. Ticking countdown labels
+    /// redraw in place and do not trigger a panel rebuild.
+    var accountLayoutSignature: String {
+        guard let account else { return accountLoaded ? "loaded-empty" : "loading" }
+        let identity = [account.account?.email ?? "", account.account?.plan ?? ""].joined(separator: "|")
+        let windows = (account.quota?.windows ?? []).map {
+            [String($0.slot), String($0.usedPercent), String($0.durationMinutes ?? -1), String($0.resetsAt ?? -1)].joined(separator: ":")
+        }.joined(separator: ",")
+        return [account.state, identity, windows, account.message ?? "", account.code ?? "",
+                account.stale == true ? "stale" : "fresh", account.refreshing == true ? "refreshing" : "idle",
+                account.quota?.limited.map { $0 ? "limited" : "allowed" } ?? "no-signal"].joined(separator: "#")
     }
     var presentation: StatusPresentation {
         MonitorRules.status(feed: feed, connected: connected, starting: starting, failedAttempts: failures, now: displayNow)
@@ -410,8 +520,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Menu-bar utility: no Dock tile, no arbitrary desktop window. The only
         // surface is an anchored popover owned by the status-bar item.
         NSApp.setActivationPolicy(.accessory)
-        NSApp.appearance = NSAppearance(named: .aqua)
 
+        NSApp.appearance = store.look.appearance
+        store.onAppearanceChange = { NSApp.appearance = $0 }
         ensureVisibleStatusItem()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.autosaveName = statusItemAutosaveName
@@ -575,8 +686,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func hidePanel() {
         panel?.orderOut(nil)
-        store.recentLimit = 5
-        store.pendingExpanded = false
+        store.resetPages()
         hideHoverCard()
         removeOutsideClickMonitor()
     }
@@ -994,17 +1104,25 @@ struct MonitorApp {
     }
     let first = MonitorStore(autoRefresh: false, preferences: prefs)
     first.loadPreview(historyFeed(day: 100))
-    check(first.pending.count == 4 && first.pendingShown.count == 3, "initial unread window and cap")
+    check(first.pending.count == 4 && first.pendingShown.count == 4, "initial unread window and cap")
     check(first.history.last?.id == "23", "old unread remains in history")
-    check(first.recentShown.count == 5, "recent cap")
-    first.recentLimit += 10
-    first.pendingExpanded = true
-    check(first.recentShown.count == 15 && first.pendingShown.count == 4, "expand both sections")
+    check(first.look == .system && first.look.appearance == nil, "system appearance by default")
+    first.look = .midnight
+    check(first.recentShown.count == 8 && first.historyPages == 3, "history page size")
+    first.historyPage = 2
+    first.loadPreview(historyFeed(day: 100))
+    check(first.recentShown.first?.id == "20" && first.recentShown.count == 4, "refresh keeps partial last page")
+    for i in 4...8 { first.toggleFlag(String(i)) }
+    first.pendingPage = 1
+    check(first.pendingShown.count == 1 && first.historyPage == 1, "independent pages and history clamp")
+    for i in 4...8 { first.toggleFlag(String(i)) }
+    check(first.pendingPage == 0 && first.pendingShown.count == 4, "pending page clamps after removal")
     first.toggleFlag("22")
     check(first.pending.first?.id == "22" && first.history.count == 19, "flag takes priority without duplication")
     first.filter = "other"
-    check(first.recentLimit == 5 && !first.pendingExpanded && first.pending.count == 1 && first.history.isEmpty, "filter resets paging")
+    check(first.historyPage == 0 && first.pendingPage == 0 && first.pending.count == 1 && first.history.isEmpty, "filter resets paging")
     let restored = MonitorStore(autoRefresh: false, preferences: UserDefaults(suiteName: suite))
+    check(restored.look == .midnight && restored.look.appearance?.name == .darkAqua, "appearance survives restart")
     restored.loadPreview(historyFeed(day: 130))
     check(restored.pending.count == 5 && restored.pending.first?.id == "22", "flags and unread survive restart and age")
     restored.loadPreview(historyFeed(day: 130, unread: false, running: true))
@@ -1022,6 +1140,22 @@ struct MonitorApp {
     let regressSide = try! JSONDecoder().decode(TaskRow.self, from: Data(regressSideJSON.utf8))
     check(regressSide.isSide, "attached rows flagged as side")
     check(MonitorRules.recentRows([regressSide], now: 200).map(\.id) == ["s1"], "side conversations included in recent")
+    let tabs = MonitorStore.preview(fixture("side-tabs"))
+    check(tabs.live.map(\.id) == ["active"], "closed tab cannot hide running work")
+    check(tabs.pending.isEmpty && tabs.recentShown.map(\.id) == ["open", "unknown"], "closed unread only in history")
+    check(tabs.hasClosed, "short list can expand for hidden side tabs")
+    tabs.includeClosed = true
+    check(tabs.recentShown.map(\.id) == ["closed", "open", "unknown"], "chronological history")
+    check(tabs.recentShown.first?.parentThreadId == "main" && tabs.recentShown.first?.displayProject == "dataworks", "parent metadata decoded")
+    tabs.includeClosed = false
+    tabs.toggleFlag("closed")
+    check(tabs.pending.map(\.id) == ["closed"] && !tabs.hasClosed, "manual flag overrides hidden tab")
+    tabs.toggleFlag("closed")
+    check(tabs.pending.isEmpty && tabs.hasClosed, "unflag returns closed tab to history")
+    tabs.selectProject("dataworks")
+    check(tabs.recentShown.isEmpty && tabs.hasClosed, "only a hidden tab in the parent project")
+    tabs.includeClosed = true
+    check(tabs.recentShown.first?.id == "closed", "recover closed tab under its displayed project")
     print("selftest passed: filtering, expansion, status precedence, recent completed, completion precedence, and side distinction")
     exit(0)
 }
