@@ -87,6 +87,11 @@ func check(_ a: Double,_ b: Double,_ eps: Double = 0.001) { expect(abs(a-b) <= e
     expect(MonitorRules.liveRows(unknownLive.rows).count == 1)
     expect(MonitorRules.status(feed:unknownLive,connected:true,starting:false,failedAttempts:0,now:100).title == "1 待核实")
     expect(unknownLive.rows[0].presentation(now: 100).accent == .unknown)
+    let receipts = try decoded(#"{"now":100,"version":3,"rows":[{"id":"manual","title":"M","manual_unread":true},{"id":"ordinary","title":"O","unread":true},{"id":"read","title":"R","unread":false,"manual_unread":false},{"id":"legacy","title":"L"}]}"#).rows
+    expect(receipts[0].manualUnread == true && receipts[0].unread == nil)
+    expect(receipts[1].unread == true && receipts[1].manualUnread == nil)
+    expect(receipts[2].unread == false && receipts[2].manualUnread == false)
+    expect(receipts[3].unread == nil && receipts[3].manualUnread == nil)
     let idle=try decoded(#"{"now":100,"version":3,"rows":[{"id":"x","title":"A","turns":[{"status":"failed"}]}]}"#)
     expect(MonitorRules.status(feed:idle,connected:true,starting:false,failedAttempts:0,now:100).title=="空闲")
     // Account quota is an independent feed. Legacy task payloads remain valid

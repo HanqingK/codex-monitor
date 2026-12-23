@@ -18,6 +18,48 @@ def event(t, **q):
 
 
 class TestMonitor(unittest.TestCase):
+    @patch('live.time.time', return_value=1000)
+    def test_manual_unread_is_exact_empty_receipt(self, _):
+        uid = '00000000-0000-4000-8000-000000000001'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = sqlite3.connect(root/'state_5.sqlite')
+            self.addCleanup(db.close)
+            db.execute('attach ? as hist', (str(root/'thread_history_1.sqlite'),))
+            db.executescript('''
+            create table threads(id,cwd,name,title,model,created_at,attached_thread_parent_id,archived,thread_source,rollout_path,reasoning_effort,project_id);
+            create table hist.thread_turns(thread_id,turn_id,status,started_at,completed_at,duration_ms,rollout_ordinal,rollout_byte_offset);
+            create table thread_read_receipts(thread_id,first_unread_turn);
+            ''')
+            db.execute('insert into threads values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                       (uid, '/a', 'Old', '', 'm', 1, None, 0, 'user', '/no/file', 'high', None))
+            db.execute('insert into hist.thread_turns values(?, ?, ?, ?, ?, ?, ?, ?)',
+                       (uid, 'old-turn', 'completed', 10, 20, 10000, 1, None))
+            db.execute('insert into thread_read_receipts values(?, ?)', (uid, ''))
+            db.commit()
+            def read():
+                return {r['id']: r for r in live.snapshot(root, sources={})['rows']}[uid]
+            manual = read()
+            self.assertEqual(manual['turns'][0]['tid'], 'old-turn')
+            self.assertIs(manual['manual_unread'], True)
+            self.assertNotIn('unread', manual)
+            # Ordinary non-empty receipts keep their existing terminal-turn rule.
+            for value, expected in [('missing-turn', False), ('old-turn', True), (None, False)]:
+                db.execute('update thread_read_receipts set first_unread_turn=? where thread_id=?', (value, uid))
+                db.commit()
+                row = read()
+                self.assertNotIn('manual_unread', row)
+                self.assertEqual(row.get('unread', False), expected)
+            # Whitespace is not the exact empty-string marker.
+            db.execute('update thread_read_receipts set first_unread_turn=? where thread_id=?', (' ', uid))
+            db.commit()
+            row = read()
+            self.assertNotIn('manual_unread', row)
+            self.assertFalse(row['unread'])
+            # Re-marking unread after reading brings the old thread back.
+            db.execute('update thread_read_receipts set first_unread_turn=? where thread_id=?', ('', uid))
+            db.commit()
+            self.assertTrue(read()['manual_unread'])
     def test_estimate(self):
         self.assertIsNone(live.forecast([], [70]*7 + [10]*20, 30))
         self.assertTrue(live.forecast([80]*20, [80]*20 + [90]*50, 30)['same'])

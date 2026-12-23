@@ -323,6 +323,11 @@ final class MonitorStore: ObservableObject {
         for row in MonitorRules.filtered(recent, projectId: filter) {
             if flagged.contains(row.id) {
                 saved.append(row)
+            } else if !row.sideTabClosed && row.manualUnread == true {
+                // Codex explicitly marked this conversation unread. It is
+                // user intent, so an old completion bypasses the first-use
+                // window while ordinary unread keeps the original cutoff.
+                unread.append(row)
             } else if !row.sideTabClosed && row.unread == true && (row.completedEnd ?? 0) >= cutoff {
                 unread.append(row)
             } else {
@@ -1090,12 +1095,13 @@ struct MonitorApp {
     let suite = "MonitorHistoryTests." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    func historyFeed(day: Int, unread: Bool = true, running: Bool = false) -> MonitorFeed {
+    func historyFeed(day: Int, unread: Bool = true, running: Bool = false, manualUnread: Bool = false, completedDay: Int = 100) -> MonitorFeed {
         var rows = [[String: Any]]()
         for i in 0..<24 {
             var row: [String: Any] = ["id": String(i), "title": "Task", "project_id": i == 22 ? "other" : "demo",
                 "unread": unread && (i < 4 || i == 23),
-                "turns": [["status": "completed", "end": (100 - i) * 86400]]]
+                "turns": [["status": "completed", "end": (completedDay - i) * 86400]]]
+            if manualUnread && i == 10 { row["manual_unread"] = true }
             if running && i == 22 { row["last"] = day * 86400 }
             rows.append(row)
         }
@@ -1131,6 +1137,33 @@ struct MonitorApp {
     check(restored.pending.map(\.id) == ["22"], "flag survives reopening")
     restored.toggleFlag("22")
     check(restored.pending.isEmpty && restored.history.count == 24, "unflag restores history")
+    let manualSuite = suite + ".manual"
+    let manualPrefs = UserDefaults(suiteName: manualSuite)!
+    defer { manualPrefs.removePersistentDomain(forName: manualSuite) }
+    let manual = MonitorStore(autoRefresh: false, preferences: manualPrefs)
+    manual.loadPreview(historyFeed(day: 130, unread: false, manualUnread: true))
+    check(manual.pending.map(\.id) == ["10"], "manual unread includes old conversation outside cutoff")
+    manual.loadPreview(historyFeed(day: 130, unread: false, running: true, manualUnread: true))
+    check(manual.pending.map(\.id) == ["10"] && manual.live.map(\.id) == ["22"], "refresh keeps manual pending and running row")
+    manual.toggleFlag("10")
+    check(manual.pending.map(\.id) == ["10"] && manual.pending.count == 1 && manual.history.count == 22, "flag takes priority over manual unread without duplication")
+    manual.toggleFlag("10")
+    check(manual.pending.map(\.id) == ["10"] && manual.pending.count == 1, "unflag keeps manual unread pending")
+    manual.loadPreview(historyFeed(day: 130, unread: false))
+    check(manual.pending.isEmpty && manual.history.count == 24, "cleared manual receipt falls back to history")
+    manual.loadPreview(historyFeed(day: 130, unread: true, manualUnread: false))
+    check(manual.pending.isEmpty && manual.history.count == 24, "ordinary unread still respects original cutoff")
+    manualPrefs.synchronize()
+    let advancedSuite = suite + ".advanced"
+    let advancedPrefs = UserDefaults(suiteName: advancedSuite)!
+    defer { advancedPrefs.removePersistentDomain(forName: advancedSuite) }
+    advancedPrefs.set(130 * 86400.0, forKey: "unreadSince")
+    let advanced = MonitorStore(autoRefresh: false, preferences: advancedPrefs)
+    advanced.loadPreview(historyFeed(day: 131, unread: true, completedDay: 131))
+    check(advanced.pending.map(\.id) == ["0", "1"], "new ordinary unread enters fixed window after restart")
+    advanced.loadPreview(historyFeed(day: 131, unread: false, manualUnread: true))
+    check(advanced.pending.map(\.id) == ["10"], "old manual unread bypasses fixed cutoff after restart")
+
 
     let regressMixedJSON = #"{"id":"m1","title":"mixed","turns":[{"status":"interrupted","start":100,"end":104,"duration":4},{"status":"completed","start":50,"end":94,"duration":44}]}"#
     let regressMixed = try! JSONDecoder().decode(TaskRow.self, from: Data(regressMixedJSON.utf8))

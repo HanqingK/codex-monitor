@@ -60,6 +60,7 @@ public struct TaskRow: Decodable, Identifiable {
     public let eta: EtaInfo?
     public let attentionKind: String?
     public let unread: Bool?
+    public let manualUnread: Bool?
     public let source: String?
 
     public enum CodingKeys: String, CodingKey {
@@ -74,6 +75,7 @@ public struct TaskRow: Decodable, Identifiable {
         case phaseStart = "phase_start"
         case phaseAge = "phase_age"
         case label, detail, turnState, note, stage, operation, eta, attentionKind, source, unread
+        case manualUnread = "manual_unread"
     }
 
     public var displayProjectId: String? {
