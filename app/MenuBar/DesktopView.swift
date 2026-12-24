@@ -37,6 +37,7 @@ enum PanelMetrics {
     static let maxHeight: CGFloat = 720
     static let headerHeight: CGFloat = 42
     static let filterHeight: CGFloat = 34
+    static let searchHeight: CGFloat = 38
     static let recentHeaderHeight: CGFloat = 28
     static let sectionSpacing: CGFloat = 14
     static let groupRadius: CGFloat = 10
@@ -44,7 +45,73 @@ enum PanelMetrics {
     static let noticeHeight: CGFloat = 30
     static let arrowHeight: CGFloat = 9
     static let cornerRadius: CGFloat = 12
-    static let chromeHeight: CGFloat = headerHeight + filterHeight + footerHeight + 3
+    static func chromeHeight(searchVisible: Bool) -> CGFloat {
+        headerHeight + filterHeight + footerHeight + 3 + (searchVisible ? searchHeight : 0)
+    }
+}
+
+/// The panel is non-activating. Request its field editor after the field
+/// actually joins the window, and only on explicit Find or Clear actions.
+private struct PanelSearchField: NSViewRepresentable {
+    @Binding var text: String
+    let focusRequest: Int
+
+    final class Field: NSTextField {
+        var lastRequest: Int?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil { focusAfterLayout() }
+        }
+
+        func focusAfterLayout() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let window = self.window, window.isVisible else { return }
+                window.makeKey()
+                window.makeFirstResponder(self)
+                self.currentEditor()?.selectAll(nil)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        let text: Binding<String>
+        init(_ text: Binding<String>) { self.text = text }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            text.wrappedValue = field.stringValue
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator($text) }
+
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.placeholderString = "搜索对话标题或项目"
+        field.setAccessibilityLabel("搜索对话标题或项目")
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.font = .systemFont(ofSize: 12)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateNSView(_ field: Field, context: Context) {
+        let composing = (field.currentEditor() as? NSTextView)?.hasMarkedText() == true
+        if field.stringValue != text && (!composing || field.lastRequest != focusRequest) {
+            field.stringValue = text
+        }
+        if field.lastRequest != focusRequest {
+            field.lastRequest = focusRequest
+            if field.window != nil { field.focusAfterLayout() }
+        }
+    }
 }
 
 struct DesktopPanel: View {
@@ -75,7 +142,7 @@ struct DesktopPanel: View {
     /// header and footer get centred (top band) or pushed out (clipped footer)
     /// whenever the window and the rendered content disagree by a few points.
     private var liveChromeHeight: CGFloat {
-        PanelMetrics.chromeHeight + (showsOfflineNotice ? PanelMetrics.noticeHeight : 0) + accountSectionHeight
+        PanelMetrics.chromeHeight(searchVisible: store.searchVisible) + (showsOfflineNotice ? PanelMetrics.noticeHeight : 0) + accountSectionHeight
     }
 
     private var liveListHeight: CGFloat {
@@ -203,7 +270,7 @@ struct DesktopPanel: View {
     @ViewBuilder private var content: some View {
         if store.feed == nil && !store.connected {
             statusPlaceholder(symbol: "wifi.exclamationmark", title: "正在连接本机服务", subtitle: "连接后自动显示活跃对话，无需刷新。")
-        } else if store.live.isEmpty && store.recent.isEmpty {
+        } else if !store.searchVisible && store.live.isEmpty && store.recent.isEmpty {
             statusPlaceholder(symbol: store.connected ? "checkmark.circle" : "wifi.exclamationmark", title: store.connected ? "当前没有运行任务" : "连接中断", subtitle: store.connected ? "开始对话后，进度会自动出现在这里。" : "正在重试本机只读服务。")
         } else {
             feed
@@ -225,6 +292,7 @@ struct DesktopPanel: View {
     private var feed: some View {
         VStack(spacing: 0) {
             projectPicker
+            if store.searchVisible { searchBar }
             Rectangle().fill(Palette.stroke).frame(height: 1)
             if measuring {
                 measuredRows
@@ -248,7 +316,7 @@ struct DesktopPanel: View {
     @ViewBuilder private var rowContent: some View {
         let rows = store.shown
         if rows.isEmpty && store.pending.isEmpty && store.history.isEmpty {
-            Text("此项目下没有运行任务。")
+            Text(store.searchQuery.isEmpty ? "此项目下没有运行任务。" : "没有找到匹配的对话，试试其他关键词或项目。")
                 .font(.system(size: 12))
                 .foregroundStyle(Palette.secondary)
                 .frame(maxWidth: .infinity)
@@ -258,7 +326,7 @@ struct DesktopPanel: View {
             sectionHeader("运行中", icon: "play.circle.fill", count: rows.count, tone: .running)
             SectionGroup(tone: .running) {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                    TaskRowView(row: row, now: store.displayNow, opening: store.openingId == row.id, expanded: store.expanded.contains(row.id), density: .dense, toggleExpanded: { store.toggleExpanded(row.id) }, open: { store.open(row) }, hoverChanged: { store.setHover(row.id, inside: $0) })
+                    TaskRowView(row: row, now: store.displayNow, opening: store.openingId == row.id, expanded: store.expanded.contains(row.id), density: .dense, toggleExpanded: { store.toggleExpanded(row.id) }, open: { store.open(row) }, hoverChanged: { store.setHover(row.id, inside: $0) }, query: store.searchQuery)
                     if index < rows.count - 1 { sectionDivider }
                 }
             }
@@ -274,7 +342,13 @@ struct DesktopPanel: View {
         if !store.history.isEmpty {
             sectionHeader("最近完成", icon: "checkmark.circle.fill", count: store.visibleHistory.count, tone: .history)
             SectionGroup(tone: .history) {
-                historyRows(store.recentShown, pending: false)
+                if store.visibleHistory.isEmpty && !store.searchQuery.isEmpty {
+                    Text("仅在已关闭的侧边对话中找到匹配项。")
+                        .font(.system(size: 12))
+                        .padding(.vertical, 10)
+                } else {
+                    historyRows(store.recentShown, pending: false)
+                }
             }
         }
     }
@@ -284,7 +358,7 @@ struct DesktopPanel: View {
             CompletedRowView(row: row, now: store.displayNow, opening: store.openingId == row.id,
                              flagged: store.flagged.contains(row.id), pending: pending,
                              toggleFlag: { store.toggleFlag(row.id) }, open: { store.open(row) },
-                             hoverChanged: { store.setHover(row.id, inside: $0) })
+                             hoverChanged: { store.setHover(row.id, inside: $0) }, query: store.searchQuery)
             if row.id != rows.last?.id {
                 sectionDivider
             }
@@ -348,6 +422,40 @@ struct DesktopPanel: View {
         }
     }
 
+    private var searchBar: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Palette.secondary)
+            if measuring {
+                Spacer()
+            } else {
+                PanelSearchField(text: $store.searchText, focusRequest: store.searchFocusRequest)
+                    .frame(maxWidth: .infinity)
+            }
+            if !store.searchText.isEmpty {
+                Button {
+                    store.searchText = ""
+                    store.beginSearch()
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Palette.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+                .help("清除搜索")
+            }
+            Button("取消") { store.endSearch() }
+                .buttonStyle(.plain)
+                .foregroundStyle(Palette.live)
+                .help("退出搜索 (Esc)")
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Palette.paper))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Palette.live.opacity(0.45)))
+        .padding(.horizontal, 14)
+        .frame(height: PanelMetrics.searchHeight, alignment: .top)
+    }
+
     private var projectPicker: some View {
         let all = store.feed?.projects ?? []
         let working = store.live.filter { $0.kind == .working || $0.kind == .finishing }.count
@@ -358,6 +466,18 @@ struct DesktopPanel: View {
             if waiting > 0 { summaryDot(count: waiting, color: Palette.amber, label: "等待你", accessibleLabel: "待你处理") }
             if quiet > 0 { summaryDot(count: quiet, color: Palette.neutral, label: "待核实", accessibleLabel: "待核实") }
             Spacer(minLength: 4)
+            Button {
+                if store.searchVisible { store.endSearch() } else { store.beginSearch() }
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(store.searchVisible ? Palette.live : Palette.secondary)
+                    .frame(width: 24, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressableButtonStyle())
+            .help("搜索对话标题或项目 (⌘F)")
+            .accessibilityLabel(store.searchVisible ? "退出搜索" : "搜索对话标题或项目")
             Menu {
                 Button { store.filter = ProjectFilter.all } label: { filterOption("全部项目", ProjectFilter.all) }
                 Divider()
@@ -618,6 +738,19 @@ struct PressableButtonStyle: ButtonStyle {
 
 // MARK: Task row
 
+private func highlighted(_ value: String, query: String) -> Text {
+    guard !query.isEmpty else { return Text(value) }
+    var result = AttributedString(value)
+    var start = result.startIndex
+    while start < result.endIndex,
+          let match = result[start...].range(of: query, options: .caseInsensitive, locale: .current),
+          match.upperBound > start {
+        result[match].backgroundColor = Color.yellow.opacity(0.42)
+        start = match.upperBound
+    }
+    return Text(result)
+}
+
 enum TaskRowDensity { case dense, comfortable }
 
 struct SideBadge: View {
@@ -656,6 +789,7 @@ struct TaskRowView: View {
     let toggleExpanded: () -> Void
     let open: () -> Void
     let hoverChanged: (Bool) -> Void
+    let query: String
     @State private var hovering = false
 
     private var model: TaskPresentation { row.presentation(now: now) }
@@ -691,13 +825,13 @@ struct TaskRowView: View {
             HStack(spacing: 6) {
                 if row.isSubtask { subtaskBadge }
                 if row.isSide { SideBadge() }
-                Text(row.title)
+                highlighted(row.title, query: query)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Palette.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text(row.displayProject).font(.system(size: 11)).foregroundStyle(Palette.secondary)
+                highlighted(row.displayProject, query: query).font(.system(size: 11)).foregroundStyle(Palette.secondary)
                 if hovering || expanded { controls(compact: true) }
             }
             densePhase
@@ -798,7 +932,7 @@ struct TaskRowView: View {
     private var heading: some View {
         HStack(spacing: 6) {
             Circle().fill(accent).frame(width: 6, height: 6)
-            Text(row.displayProject)
+            highlighted(row.displayProject, query: query)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Palette.secondary)
                 .lineLimit(1)
@@ -820,7 +954,7 @@ struct TaskRowView: View {
     }
 
     private var title: some View {
-        Text(row.title)
+        highlighted(row.title, query: query)
             .font(.system(size: 14, weight: .semibold))
             .foregroundStyle(Palette.primary)
             .lineLimit(expanded ? 4 : 1)
@@ -925,6 +1059,7 @@ struct CompletedRowView: View {
     let toggleFlag: () -> Void
     let open: () -> Void
     let hoverChanged: (Bool) -> Void
+    let query: String
     @State private var hovering = false
 
     private var status: String? { row.completedTurn?.status }
@@ -978,7 +1113,7 @@ struct CompletedRowView: View {
     private var identityLine: some View {
         HStack(spacing: 6) {
             if row.isSide { SideBadge(closed: row.sideTabClosed) }
-            Text(row.title)
+            highlighted(row.title, query: query)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Palette.primary)
                 .lineLimit(1)
@@ -991,7 +1126,7 @@ struct CompletedRowView: View {
 
     private var metaLine: some View {
         HStack(spacing: 5) {
-            Text(row.displayProject + " ·").font(.system(size: 11, weight: .medium)).lineLimit(1).foregroundStyle(Palette.secondary)
+            (highlighted(row.displayProject, query: query) + Text(" ·")).font(.system(size: 11, weight: .medium)).lineLimit(1).foregroundStyle(Palette.secondary)
             Text(ago + "完成")
                 .font(.system(size: 11, weight: .regular))
                 .foregroundStyle(Palette.secondary)
@@ -1342,14 +1477,14 @@ enum PanelLayoutEngine {
         view.frame = NSRect(x: 0, y: 0, width: PanelMetrics.width, height: max(fitted, 100))
         view.layoutSubtreeIfNeeded()
         fitted = view.fittingSize.height
-        let chrome = PanelMetrics.chromeHeight + (store.showsOfflineNotice ? PanelMetrics.noticeHeight : 0)
+        let chrome = PanelMetrics.chromeHeight(searchVisible: store.searchVisible) + (store.showsOfflineNotice ? PanelMetrics.noticeHeight : 0)
         let height = fitted.isFinite && fitted > chrome ? min(fitted, 3000) : chrome + 60
         NSLog("panel natural height: fitted=\(fitted) chrome=\(chrome)")
         return height
     }
 
     static func layout(store: MonitorStore, maxHeight: CGFloat) -> (panel: CGFloat, list: CGFloat) {
-        let chrome = PanelMetrics.chromeHeight + (store.showsOfflineNotice ? PanelMetrics.noticeHeight : 0)
+        let chrome = PanelMetrics.chromeHeight(searchVisible: store.searchVisible) + (store.showsOfflineNotice ? PanelMetrics.noticeHeight : 0)
         let natural = naturalHeight(store: store)
         let listNatural = max(0, natural - chrome)
         let screenHeight = NSScreen.main?.visibleFrame.height ?? 800

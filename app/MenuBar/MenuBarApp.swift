@@ -28,7 +28,10 @@ enum PanelAppearance: String, CaseIterable {
 @MainActor
 final class MonitorStore: ObservableObject {
     @Published private(set) var feed: MonitorFeed? {
-        didSet { rebuildHistory() }
+        didSet {
+            recent = feed.map { MonitorRules.recentRows($0.rows, now: $0.now) } ?? []
+            rebuildHistory()
+        }
     }
     @Published private(set) var connected = false
     @Published private(set) var starting = true
@@ -40,6 +43,20 @@ final class MonitorStore: ObservableObject {
             rebuildHistory()
         }
     }
+    @Published var searchText: String = "" {
+        didSet {
+            let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard query != searchQuery else { return }
+            searchQuery = query
+            pendingPage = 0
+            historyPage = 0
+            rebuildHistory()
+            if searchVisible { onSearchChange?() }
+        }
+    }
+    @Published private(set) var searchVisible = false
+    @Published private(set) var searchFocusRequest = 0
+    var onSearchChange: (() -> Void)?
     @Published private(set) var displayNow: Double = Date().timeIntervalSince1970
     @Published private(set) var lastRefresh: Date?
     @Published private(set) var openingId: String?
@@ -265,7 +282,18 @@ final class MonitorStore: ObservableObject {
     }
 
     var live: [TaskRow] { MonitorRules.liveRows(feed?.rows ?? []) }
-    var shown: [TaskRow] { MonitorRules.filtered(live, projectId: filter) }
+    var shown: [TaskRow] {
+        MonitorRules.filtered(live, projectId: filter).filter { matchesSearch($0) }
+    }
+    private(set) var searchQuery = ""
+
+    private func matchesSearch(_ row: TaskRow) -> Bool {
+        let query = searchQuery
+        guard !query.isEmpty else { return true }
+        return row.title.localizedCaseInsensitiveContains(query)
+            || row.displayProject.localizedCaseInsensitiveContains(query)
+    }
+
     private let defaults: UserDefaults?
     private var unreadSince: Double?
     @Published private(set) var flagged: Set<String>
@@ -286,6 +314,7 @@ final class MonitorStore: ObservableObject {
     private(set) var pending: [TaskRow] = []
     private(set) var history: [TaskRow] = []
     private var openHistory: [TaskRow] = []
+    private var pagesBeforeSearch: (pending: Int, history: Int)?
     var hasClosed: Bool { openHistory.count < history.count }
     var visibleHistory: [TaskRow] { includeClosed ? history : openHistory }
     private let pageSize = 8
@@ -296,9 +325,36 @@ final class MonitorStore: ObservableObject {
 
     private func pageCount(_ count: Int) -> Int { max(1, (count + pageSize - 1) / pageSize) }
 
+    private func clampPages() {
+        if pendingPage >= pendingPages { pendingPage = pendingPages - 1 }
+        if historyPage >= historyPages { historyPage = historyPages - 1 }
+    }
+
     func resetPages() {
         pendingPage = 0
         includeClosed = false
+        pagesBeforeSearch = nil
+    }
+
+    func beginSearch() {
+        searchFocusRequest += 1
+        guard !searchVisible else { return }
+        pagesBeforeSearch = (pendingPage, historyPage)
+        searchVisible = true
+        onSearchChange?()
+    }
+
+    func endSearch() {
+        guard searchVisible else { return }
+        searchVisible = false
+        searchText = ""
+        if let pages = pagesBeforeSearch {
+            pagesBeforeSearch = nil
+            pendingPage = pages.pending
+            historyPage = pages.history
+        }
+        clampPages()
+        onSearchChange?()
     }
 
     func toggleFlag(_ id: String) {
@@ -316,11 +372,10 @@ final class MonitorStore: ObservableObject {
             unreadSince = cutoff
             defaults?.set(cutoff, forKey: "unreadSince")
         }
-        recent = MonitorRules.recentRows(feed.rows, now: feed.now)
         var saved: [TaskRow] = []
         var unread: [TaskRow] = []
         history = []
-        for row in MonitorRules.filtered(recent, projectId: filter) {
+        for row in MonitorRules.filtered(recent, projectId: filter) where matchesSearch(row) {
             if flagged.contains(row.id) {
                 saved.append(row)
             } else if !row.sideTabClosed && row.manualUnread == true {
@@ -336,8 +391,7 @@ final class MonitorStore: ObservableObject {
         }
         pending = saved + unread
         openHistory = history.filter { !$0.sideTabClosed }
-        if pendingPage >= pendingPages { pendingPage = pendingPages - 1 }
-        if historyPage >= historyPages { historyPage = historyPages - 1 }
+        clampPages()
     }
 
     /// Everything whose change can alter what the panel renders or how tall it
@@ -397,6 +451,8 @@ final class MonitorStore: ObservableObject {
         parts.append("pending:\(pending.count):\(pendingPage)")
         parts.append("history:\(history.count):\(historyPage):\(includeClosed)")
         parts.append(filter)
+        parts.append(searchQuery)
+        parts.append(searchVisible ? "search:open" : "search:closed")
         parts.append((feed?.projects ?? []).map { $0.name }.joined(separator: "\u{1E}"))
         parts.append(accountLayoutSignature)
         parts.append(openHint ?? "")
@@ -432,9 +488,8 @@ extension MonitorStore {
     func selectProject(_ project: String) { filter = project }
 }
 
-/// A borderless, non-activating panel. It never pulls focus away from the app
-/// the user is working in, and its frame belongs to us alone, so the window and
-/// the content inside it can never drift apart the way a native popover does.
+/// A non-activating panel can receive search keystrokes while keeping the
+/// user's application active. Only the main panel is made key, never the hover card.
 @MainActor
 final class AnchorPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -508,7 +563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var didCapture = false
     private var previewMode = false
     private var outsideClickMonitor: Any?
-    private var localClickMonitor: Any?
+    private var localEventMonitor: Any?
     private var layoutSignature = ""
     private var cardPanel: AnchorPanel?
     private var cardHost: NSHostingView<HoverCardView>?
@@ -546,6 +601,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.setAccessibilityLabel("Codex Monitor")
         }
         render()
+        store.onSearchChange = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.panel?.isVisible == true else { return }
+                self.refreshPanel()
+            }
+        }
         store.onHoverChange = { [weak self] id in
             Task { @MainActor in self?.hoverCardChanged(id) }
         }
@@ -679,6 +740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // first rows, so the inconsistent measure-then-pin frame is never seen.
         panel?.alphaValue = 0
         panel?.orderFrontRegardless()
+        panel?.makeKey()
         installOutsideClickMonitor()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
             guard let self, let panel = self.panel, panel.isVisible else { return }
@@ -691,6 +753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func hidePanel() {
         panel?.orderOut(nil)
+        store.endSearch()
         store.resetPages()
         hideHoverCard()
         removeOutsideClickMonitor()
@@ -949,8 +1012,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in self?.dismissIfOutside() }
         }
-        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
             guard let self else { return event }
+            if event.type == .keyDown {
+                guard let panel = self.panel, event.window === panel, panel.isKeyWindow else { return event }
+                let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                let editor = panel.firstResponder as? NSTextView
+                if flags == .command, let key = event.charactersIgnoringModifiers?.lowercased() {
+                    if key == "f" {
+                        self.store.beginSearch()
+                        editor?.selectAll(nil)
+                        return nil
+                    }
+                    // This accessory application has no Edit menu.
+                    if self.store.searchVisible, let editor, editor.isFieldEditor {
+                        switch key {
+                        case "a": editor.selectAll(nil)
+                        case "c": editor.copy(nil)
+                        case "x": editor.cut(nil)
+                        case "v": editor.paste(nil)
+                        default: return event
+                        }
+                        return nil
+                    }
+                }
+                if event.keyCode == 53, self.store.searchVisible, editor?.hasMarkedText() != true {
+                    self.store.endSearch()
+                    return nil
+                }
+                return event
+            }
             if let window = event.window {
                 let className = String(describing: type(of: window))
                 if className.contains("Menu") { return event }
@@ -975,8 +1066,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func removeOutsideClickMonitor() {
         if let monitor = outsideClickMonitor { NSEvent.removeMonitor(monitor) }
         outsideClickMonitor = nil
-        if let monitor = localClickMonitor { NSEvent.removeMonitor(monitor) }
-        localClickMonitor = nil
+        if let monitor = localEventMonitor { NSEvent.removeMonitor(monitor) }
+        localEventMonitor = nil
     }
 
     private func captureIfNeeded() {
@@ -1101,6 +1192,7 @@ struct MonitorApp {
             var row: [String: Any] = ["id": String(i), "title": "Task", "project_id": i == 22 ? "other" : "demo",
                 "unread": unread && (i < 4 || i == 23),
                 "turns": [["status": "completed", "end": (completedDay - i) * 86400]]]
+            if i == 22 { row["title"] = "GTA 标注同步" }
             if manualUnread && i == 10 { row["manual_unread"] = true }
             if running && i == 22 { row["last"] = day * 86400 }
             rows.append(row)
@@ -1108,6 +1200,48 @@ struct MonitorApp {
         let data = try! JSONSerialization.data(withJSONObject: ["now": day * 86400, "rows": rows])
         return try! JSONDecoder().decode(MonitorFeed.self, from: data)
     }
+    // Match titles across pages before slicing either group. Refresh and
+    // repeated Find commands must preserve the user's original page numbers.
+    let search = MonitorStore.preview(historyFeed(day: 100))
+    search.beginSearch()
+    search.searchText = "  gta 标注  "
+    check(search.recentShown.map(\.id) == ["22"] && search.historyPages == 1, "search reaches page three")
+    search.endSearch()
+    for i in 4...8 { search.toggleFlag(String(i)) }
+    search.pendingPage = 1
+    search.historyPage = 1
+    search.beginSearch()
+    search.searchText = "标注"
+    check(search.pendingPage == 0 && search.historyPage == 0 && search.pending.isEmpty, "query resets both pages")
+    search.loadPreview(historyFeed(day: 100))
+    check(search.searchText == "标注" && search.recentShown.map(\.id) == ["22"], "refresh preserves search")
+    search.beginSearch()
+    search.toggleFlag("22")
+    check(search.pendingShown.map(\.id) == ["22"] && search.history.isEmpty, "flag moves a match without duplication")
+    search.toggleFlag("22")
+    search.searchText = "no such title"
+    check(search.pending.isEmpty && search.history.isEmpty && search.recent.count == 24, "empty results preserve source")
+    search.searchText = ""
+    check(search.pending.count == 9 && search.history.count == 15 && search.searchVisible, "clear keeps search open")
+    search.endSearch()
+    check(!search.searchVisible && search.pendingPage == 1 && search.historyPage == 1, "exit restores both pages")
+    search.beginSearch()
+    search.searchText = "GTA"
+    search.filter = "demo"
+    check(search.history.isEmpty && search.pending.isEmpty, "project and search intersect")
+    search.endSearch()
+    check(search.pendingPage == 0 && search.historyPage == 0, "project change invalidates saved pages")
+
+    let byProject = MonitorStore.preview(fixture("recent-completed"))
+    byProject.beginSearch()
+    byProject.searchText = "ANALYTICS"
+    check(byProject.shown.map(\.id) == ["a2"] && byProject.recentShown.map(\.id) == ["c2"], "case insensitive project search")
+    check(byProject.live.count == 2 && byProject.recent.count == 4, "search leaves status counts alone")
+    byProject.searchText = "Demo progress note"
+    check(byProject.shown.isEmpty && byProject.history.isEmpty, "exclude body and progress text")
+    byProject.endSearch()
+    check(byProject.shown.count == 2 && byProject.history.count == 4, "exit clears query")
+
     let first = MonitorStore(autoRefresh: false, preferences: prefs)
     first.loadPreview(historyFeed(day: 100))
     check(first.pending.count == 4 && first.pendingShown.count == 4, "initial unread window and cap")
@@ -1189,6 +1323,12 @@ struct MonitorApp {
     check(tabs.recentShown.isEmpty && tabs.hasClosed, "only a hidden tab in the parent project")
     tabs.includeClosed = true
     check(tabs.recentShown.first?.id == "closed", "recover closed tab under its displayed project")
-    print("selftest passed: filtering, expansion, status precedence, recent completed, completion precedence, and side distinction")
+    tabs.includeClosed = false
+    tabs.beginSearch()
+    tabs.searchText = "DATAWORKS"
+    check(tabs.hasClosed && tabs.recentShown.isEmpty, "closed matches stay hidden")
+    tabs.includeClosed = true
+    check(tabs.recentShown.map(\.id) == ["closed"], "search uses the parent project of side conversations")
+    print("selftest passed: search, filtering, expansion, status precedence, recent completed, completion precedence, and side distinction")
     exit(0)
 }

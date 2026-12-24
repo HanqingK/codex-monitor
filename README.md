@@ -13,6 +13,7 @@ A read-only, local-only macOS panel that shows your active Codex conversations a
 
 ## Features
 
+- With the panel open, press `⌘F` or click the magnifying glass beside the project filter. Search matches conversation titles and project names across all loaded pages, ignoring case. Project and closed-tab filters still apply. Press `Esc` to restore the previous pages.
 - One line per task: project, title, current activity, phase timer, elapsed time, estimated finish window.
 - Status semantics: running / waiting-on-you / reply-generated / stale / idle, each with its own color and countdown behavior.
 - ETA from the distribution of completed historical turns (median + P25/P75 window), per-project when enough samples exist.
