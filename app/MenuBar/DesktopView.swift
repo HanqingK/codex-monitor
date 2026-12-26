@@ -172,7 +172,14 @@ struct DesktopPanel: View {
 
     private var topBar: some View {
         HStack(spacing: 9) {
-            Image(systemName: "terminal.fill").font(.system(size: 19, weight: .medium)).foregroundStyle(Palette.live)
+            Image(nsImage: BrandGlyph.titleImage())
+                .renderingMode(.template)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 18, height: 16)
+                .foregroundStyle(Palette.live)
+                .accessibilityHidden(true)
             Text("Codex Monitor")
                 .font(.system(size: 14.5, weight: .semibold, design: .rounded))
                 .foregroundStyle(Palette.primary)

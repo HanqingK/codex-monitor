@@ -5,6 +5,50 @@ import SwiftUI
 // Native desktop host. A floating panel is the reliable primary entry, with a
 // compact NSStatusItem shortcut for roomy menu bars. Refreshing is read-only.
 
+@MainActor
+enum BrandGlyph {
+    /// The menu bar, panel title and offscreen preview share one template PNG.
+    static let statusSize = NSSize(width: 16, height: 16)
+
+    private static func resourceURL() -> URL? {
+        if let bundled = Bundle.main.url(forResource: "MenuGlyph", withExtension: "png") { return bundled }
+        let source = URL(fileURLWithPath: #filePath)
+        let candidate = source.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/MenuGlyph.png")
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+    }
+
+    private static func template(_ img: NSImage) -> NSImage {
+        img.isTemplate = true
+        return img
+    }
+
+    static func statusImage() -> NSImage {
+        if let url = resourceURL(), let img = NSImage(contentsOf: url) {
+            img.size = statusSize
+            return template(img)
+        }
+        let image = NSImage(size: statusSize, flipped: false) { _ in
+            let p = NSBezierPath()
+            p.lineWidth = 2
+            p.lineCapStyle = .round
+            p.lineJoinStyle = .round
+            let pts: [(CGFloat, CGFloat)] = [(1, 9), (5, 9), (7.5, 14), (10.5, 3), (13.5, 9.5), (19, 9.5)]
+            p.move(to: NSPoint(x: pts[0].0, y: pts[0].1))
+            for q in pts.dropFirst() { p.line(to: NSPoint(x: q.0, y: q.1)) }
+            NSColor.black.setStroke()
+            p.stroke()
+            return true
+        }
+        return template(image)
+    }
+
+    static func titleImage() -> NSImage {
+        let image = resourceURL().flatMap { NSImage(contentsOf: $0) } ?? statusImage()
+        return template(image)
+    }
+}
+
 enum PanelAppearance: String, CaseIterable {
     case system, mist, midnight
 
@@ -588,7 +632,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.autosaveName = statusItemAutosaveName
         item.isVisible = true
         if let button = item.button {
-            button.image = Self.menuGlyph()
+            button.image = BrandGlyph.statusImage()
             button.image?.isTemplate = true
             button.imagePosition = .imageOnly
             button.imageScaling = .scaleProportionallyDown
@@ -642,29 +686,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let defaults = UserDefaults.standard
         if defaults.object(forKey: positionKey) == nil { defaults.set(130, forKey: positionKey) }
         defaults.set(true, forKey: visibleKey)
-    }
-
-    private static func menuGlyph() -> NSImage {
-        if let url = Bundle.main.url(forResource: "MenuGlyph", withExtension: "png"),
-           let img = NSImage(contentsOf: url) {
-            img.size = NSSize(width: 20, height: 18)
-            img.isTemplate = true
-            return img
-        }
-        let image = NSImage(size: NSSize(width: 20, height: 18), flipped: false) { _ in
-            let p = NSBezierPath()
-            p.lineWidth = 2
-            p.lineCapStyle = .round
-            p.lineJoinStyle = .round
-            let pts: [(CGFloat, CGFloat)] = [(1, 9), (5, 9), (7.5, 14), (10.5, 3), (13.5, 9.5), (19, 9.5)]
-            p.move(to: NSPoint(x: pts[0].0, y: pts[0].1))
-            for q in pts.dropFirst() { p.line(to: NSPoint(x: q.0, y: q.1)) }
-            NSColor.black.setStroke()
-            p.stroke()
-            return true
-        }
-        image.isTemplate = true
-        return image
     }
 
     func render() {
