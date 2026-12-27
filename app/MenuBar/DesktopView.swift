@@ -322,15 +322,8 @@ struct DesktopPanel: View {
 
     @ViewBuilder private var rowContent: some View {
         let rows = store.shown
-        if rows.isEmpty && store.pending.isEmpty && store.history.isEmpty {
-            Text(store.searchQuery.isEmpty ? "此项目下没有运行任务。" : "没有找到匹配的对话，试试其他关键词或项目。")
-                .font(.system(size: 12))
-                .foregroundStyle(Palette.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 28)
-        }
         if !rows.isEmpty {
-            sectionHeader("运行中", icon: "play.circle.fill", count: rows.count, tone: .running)
+            runningHeader(count: rows.count)
             SectionGroup(tone: .running) {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                     TaskRowView(row: row, now: store.displayNow, opening: store.openingId == row.id, expanded: store.expanded.contains(row.id), density: .dense, toggleExpanded: { store.toggleExpanded(row.id) }, open: { store.open(row) }, hoverChanged: { store.setHover(row.id, inside: $0) }, query: store.searchQuery)
@@ -339,31 +332,93 @@ struct DesktopPanel: View {
             }
             .padding(.bottom, PanelMetrics.sectionSpacing)
         }
-        if !store.pending.isEmpty {
-            sectionHeader("待处理", icon: "flag.fill", count: store.pending.count, tone: .pending)
-            SectionGroup(tone: .pending) {
-                historyRows(store.pendingShown, pending: true)
-            }
-            .padding(.bottom, PanelMetrics.sectionSpacing)
-        }
-        if !store.history.isEmpty {
-            sectionHeader("最近完成", icon: "checkmark.circle.fill", count: store.visibleHistory.count, tone: .history)
+        if !store.recent.isEmpty || rows.isEmpty {
+            conversationHeader
             SectionGroup(tone: .history) {
-                if store.visibleHistory.isEmpty && !store.searchQuery.isEmpty {
-                    Text("仅在已关闭的侧边对话中找到匹配项。")
+                if store.visibleHistory.isEmpty {
+                    Text(emptyMessage)
                         .font(.system(size: 12))
-                        .padding(.vertical, 10)
+                        .foregroundStyle(Palette.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 18)
                 } else {
-                    historyRows(store.recentShown, pending: false)
+                    historyRows(store.recentShown)
                 }
             }
         }
     }
 
-    private func historyRows(_ rows: [TaskRow], pending: Bool) -> some View {
+    private var emptyMessage: String {
+        switch store.conversationTab {
+        case .unread: return store.searchQuery.isEmpty ? "没有未读会话" : "没有匹配的未读会话"
+        case .flagged: return store.searchQuery.isEmpty ? "点击会话右侧的旗标，留到以后查看。" : "没有匹配的已标记会话"
+        case .recent:
+            if store.hasClosed { return "勾选「含已关闭」查看已关闭的侧边对话。" }
+            return store.searchQuery.isEmpty ? "暂无最近会话" : "没有找到匹配的对话，试试其他关键词或项目。"
+        }
+    }
+
+    private var conversationHeader: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                conversationTabs
+                Spacer(minLength: 0)
+                conversationControls
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                conversationTabs
+                HStack { Spacer(); conversationControls }
+            }
+        }
+        .padding(.bottom, 6)
+    }
+
+    private var conversationTabs: some View {
+        HStack(spacing: 4) {
+            ForEach(ConversationTab.allCases, id: \.self) { tab in
+                let selected = store.conversationTab == tab
+                Button {
+                    store.conversationTab = tab
+                } label: {
+                    HStack(spacing: 4) {
+                        if tab == .flagged {
+                            Image(systemName: "flag.fill").font(.system(size: 10))
+                        }
+                        Text(tab.rawValue)
+                        if tab != .recent {
+                            Text(String(tab == .unread ? store.unreadRows.count : store.flaggedRows.count))
+                                .monospacedDigit()
+                        }
+                    }
+                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? Palette.live : Palette.secondary)
+                    .padding(.horizontal, 7)
+                    .frame(height: PanelMetrics.recentHeaderHeight)
+                    .contentShape(Rectangle())
+                    .overlay(alignment: .bottom) {
+                        if selected { Capsule().fill(Palette.live).frame(height: 2) }
+                    }
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .fixedSize()
+    }
+
+    @ViewBuilder private var conversationControls: some View {
+        if store.conversationTab == .recent && store.hasClosed {
+            Toggle("含已关闭", isOn: $store.includeClosed)
+                .toggleStyle(.checkbox).controlSize(.small)
+                .fixedSize().help("包含已关闭的侧边对话")
+        }
+        pager($store.historyPage, pages: store.historyPages, title: store.conversationTab.rawValue)
+    }
+
+    private func historyRows(_ rows: [TaskRow]) -> some View {
         ForEach(rows) { row in
             CompletedRowView(row: row, now: store.displayNow, opening: store.openingId == row.id,
-                             flagged: store.flagged.contains(row.id), pending: pending,
+                             flagged: store.flagged.contains(row.id), unread: store.unreadIDs.contains(row.id),
                              toggleFlag: { store.toggleFlag(row.id) }, open: { store.open(row) },
                              hoverChanged: { store.setHover(row.id, inside: $0) }, query: store.searchQuery)
             if row.id != rows.last?.id {
@@ -376,32 +431,20 @@ struct DesktopPanel: View {
         Rectangle().fill(Palette.stroke).frame(height: 1).padding(.horizontal, 6)
     }
 
-    private func sectionHeader(_ title: String, icon: String, count: Int, tone: SectionTone) -> some View {
+    private func runningHeader(count: Int) -> some View {
         HStack(spacing: 7) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(tone.accent)
-                .frame(width: 17, height: 17)
-                .background(Circle().fill(tone.accent.opacity(0.12)))
-            Text(title)
+            Image(systemName: "play.circle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Palette.live)
+                .frame(width: 17)
+            Text("运行中")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Palette.primary.opacity(0.88))
             Spacer()
-            if tone == .history && store.hasClosed {
-                Toggle("含已关闭", isOn: $store.includeClosed)
-                    .toggleStyle(.checkbox).controlSize(.small)
-                    .fixedSize().help("包含已关闭的侧边对话")
-            }
-            if tone == .history {
-                pager($store.historyPage, pages: store.historyPages, title: title)
-            } else if tone == .pending {
-                pager($store.pendingPage, pages: store.pendingPages, title: title)
-            } else {
-                Text("\(count) 条")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(Palette.secondary)
-            }
+            Text("\(count) 条")
+                .font(.system(size: 10.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Palette.secondary)
         }
         .padding(.horizontal, 7)
         .frame(height: PanelMetrics.recentHeaderHeight)
@@ -540,12 +583,11 @@ struct DesktopPanel: View {
 }
 
 enum SectionTone {
-    case running, pending, history
+    case running, history
 
     var accent: Color {
         switch self {
         case .running: return Palette.live
-        case .pending: return Palette.amber
         case .history: return Palette.success
         }
     }
@@ -1053,7 +1095,7 @@ struct TaskRowView: View {
 
 // MARK: Completed row
 
-/// A two-line row shared by pending and recent history.
+/// A two-line row shared by all conversation tabs.
 /// Identity and title on top, completion recency and duration below, with the
 /// jump action revealed on hover just like a live row. Split into small
 /// sub-views so the SwiftUI type-checker stays fast.
@@ -1062,7 +1104,7 @@ struct CompletedRowView: View {
     let now: Double
     let opening: Bool
     let flagged: Bool
-    let pending: Bool
+    let unread: Bool
     let toggleFlag: () -> Void
     let open: () -> Void
     let hoverChanged: (Bool) -> Void
@@ -1084,7 +1126,7 @@ struct CompletedRowView: View {
             }
             .buttonStyle(.plain)
             .help("在 Codex 打开 " + row.title)
-            .accessibilityLabel(accessibilityText)
+            .accessibilityLabel((unread ? "未读，" : "") + accessibilityText)
             Button(action: toggleFlag) {
                 Image(systemName: flagged ? "flag.fill" : "flag")
                     .font(.system(size: 12))
@@ -1094,8 +1136,8 @@ struct CompletedRowView: View {
             }
             .buttonStyle(.plain)
             .opacity(flagged || hovering ? 1 : 0)
-            .help(flagged ? "取消稍后处理" : "稍后处理")
-            .accessibilityLabel(flagged ? "取消稍后处理" : "稍后处理")
+            .help(flagged ? "取消标记" : "标记会话")
+            .accessibilityLabel(flagged ? "取消标记" : "标记会话")
         }
         .padding(.vertical, 5)
         .padding(.horizontal, 6)
@@ -1119,6 +1161,7 @@ struct CompletedRowView: View {
 
     private var identityLine: some View {
         HStack(spacing: 6) {
+            if unread { Circle().fill(Palette.blue).frame(width: 6, height: 6) }
             if row.isSide { SideBadge(closed: row.sideTabClosed) }
             highlighted(row.title, query: query)
                 .font(.system(size: 13, weight: .medium))
@@ -1143,11 +1186,6 @@ struct CompletedRowView: View {
                     .foregroundStyle(Palette.secondary)
             }
             Spacer(minLength: 8)
-            if pending {
-                Text(flagged ? "稍后处理" : "未读")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(flagged ? Palette.amber : Palette.blue)
-            }
             if status != "completed" {
                 Text(MonitorRules.outcomeText(status))
                     .font(.system(size: 11, weight: .medium))

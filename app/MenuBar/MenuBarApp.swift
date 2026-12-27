@@ -69,6 +69,12 @@ enum PanelAppearance: String, CaseIterable {
     }
 }
 
+enum ConversationTab: String, CaseIterable {
+    case recent = "最近会话"
+    case unread = "未读"
+    case flagged = "已标记"
+}
+
 @MainActor
 final class MonitorStore: ObservableObject {
     @Published private(set) var feed: MonitorFeed? {
@@ -84,7 +90,6 @@ final class MonitorStore: ObservableObject {
         didSet {
             guard oldValue != filter else { return }
             resetPages()
-            rebuildHistory()
         }
     }
     @Published var searchText: String = "" {
@@ -92,7 +97,6 @@ final class MonitorStore: ObservableObject {
             let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard query != searchQuery else { return }
             searchQuery = query
-            pendingPage = 0
             historyPage = 0
             rebuildHistory()
             if searchVisible { onSearchChange?() }
@@ -135,6 +139,8 @@ final class MonitorStore: ObservableObject {
         self.defaults = defaults
         self.look = PanelAppearance(rawValue: defaults?.string(forKey: "panelAppearance") ?? "") ?? .system
         self.flagged = Set(defaults?.stringArray(forKey: "followUpThreads") ?? [])
+        self.flaggedAt = defaults?.dictionary(forKey: "followUpTimes") as? [String: Double] ?? [:]
+        self.openedAt = defaults?.dictionary(forKey: "monitorOpenTimes") as? [String: Double] ?? [:]
         self.unreadSince = defaults?.object(forKey: "unreadSince") as? Double
         // Tests build a store without starting a network request.
         if autoRefresh { refresh() }
@@ -264,6 +270,7 @@ final class MonitorStore: ObservableObject {
                 let status = (response as? HTTPURLResponse)?.statusCode
                 if error == nil, status == 204 {
                     self.openingId = nil
+                    self.recordOpen(id)
                     self.flash("已交给 Codex 打开")
                 } else {
                     self.openingId = nil
@@ -349,41 +356,69 @@ final class MonitorStore: ObservableObject {
     }
     var onAppearanceChange: ((NSAppearance?) -> Void)?
 
-    @Published var pendingPage = 0
+    @Published var conversationTab: ConversationTab = .recent {
+        didSet {
+            guard oldValue != conversationTab else { return }
+            historyPage = 0
+            pageBeforeSearch = nil
+        }
+    }
     @Published var historyPage = 0
     @Published var includeClosed = false {
-        didSet { historyPage = 0 }
+        didSet {
+            historyPage = 0
+            rebuildHistory()
+        }
     }
     private(set) var recent: [TaskRow] = []
-    private(set) var pending: [TaskRow] = []
     private(set) var history: [TaskRow] = []
-    private var openHistory: [TaskRow] = []
-    private var pagesBeforeSearch: (pending: Int, history: Int)?
-    var hasClosed: Bool { openHistory.count < history.count }
-    var visibleHistory: [TaskRow] { includeClosed ? history : openHistory }
+    private(set) var unreadRows: [TaskRow] = []
+    private(set) var flaggedRows: [TaskRow] = []
+    private(set) var unreadIDs: Set<String> = []
+    private(set) var hasClosed = false
+    private var flaggedAt: [String: Double]
+    private var openedAt: [String: Double]
+    // Keep sorting separate from the live dots. A receipt can clear the dot
+    // immediately without moving the row under the pointer.
+    private var panelPriority: Set<String>?
+    private var panelOpenTimes: [String: Double]?
+    private var pageBeforeSearch: Int?
     private let pageSize = 8
-    var pendingPages: Int { pageCount(pending.count) }
-    var historyPages: Int { pageCount(visibleHistory.count) }
-    var pendingShown: [TaskRow] { Array(pending.dropFirst(pendingPage * pageSize).prefix(pageSize)) }
-    var recentShown: [TaskRow] { Array(visibleHistory.dropFirst(historyPage * pageSize).prefix(pageSize)) }
 
-    private func pageCount(_ count: Int) -> Int { max(1, (count + pageSize - 1) / pageSize) }
-
-    private func clampPages() {
-        if pendingPage >= pendingPages { pendingPage = pendingPages - 1 }
-        if historyPage >= historyPages { historyPage = historyPages - 1 }
+    var visibleHistory: [TaskRow] {
+        switch conversationTab {
+        case .recent: return history
+        case .unread: return unreadRows
+        case .flagged: return flaggedRows
+        }
     }
 
-    func resetPages() {
-        pendingPage = 0
+    var historyPages: Int { max(1, (visibleHistory.count + pageSize - 1) / pageSize) }
+    var recentShown: [TaskRow] { Array(visibleHistory.dropFirst(historyPage * pageSize).prefix(pageSize)) }
+
+    func beginPanel() {
+        panelPriority = []
+        panelOpenTimes = openedAt
+        rebuildHistory()
+    }
+
+    func endPanel() {
+        panelPriority = nil
+        panelOpenTimes = nil
+        endSearch()
+        conversationTab = .recent
+        resetPages()
+    }
+
+    private func resetPages() {
         includeClosed = false
-        pagesBeforeSearch = nil
+        pageBeforeSearch = nil
     }
 
     func beginSearch() {
         searchFocusRequest += 1
         guard !searchVisible else { return }
-        pagesBeforeSearch = (pendingPage, historyPage)
+        pageBeforeSearch = historyPage
         searchVisible = true
         onSearchChange?()
     }
@@ -392,18 +427,27 @@ final class MonitorStore: ObservableObject {
         guard searchVisible else { return }
         searchVisible = false
         searchText = ""
-        if let pages = pagesBeforeSearch {
-            pagesBeforeSearch = nil
-            pendingPage = pages.pending
-            historyPage = pages.history
+        if let page = pageBeforeSearch {
+            historyPage = min(page, historyPages - 1)
+            pageBeforeSearch = nil
         }
-        clampPages()
         onSearchChange?()
     }
 
+    func recordOpen(_ id: String) {
+        openedAt[id] = Date().timeIntervalSince1970
+        defaults?.set(openedAt, forKey: "monitorOpenTimes")
+    }
+
     func toggleFlag(_ id: String) {
-        if !flagged.insert(id).inserted { flagged.remove(id) }
+        if flagged.insert(id).inserted {
+            flaggedAt[id] = Date().timeIntervalSince1970
+        } else {
+            flagged.remove(id)
+            flaggedAt.removeValue(forKey: id)
+        }
         defaults?.set(flagged.sorted(), forKey: "followUpThreads")
+        defaults?.set(flaggedAt, forKey: "followUpTimes")
         rebuildHistory()
         setHover(id, inside: false)
     }
@@ -416,26 +460,30 @@ final class MonitorStore: ObservableObject {
             unreadSince = cutoff
             defaults?.set(cutoff, forKey: "unreadSince")
         }
-        var saved: [TaskRow] = []
-        var unread: [TaskRow] = []
-        history = []
-        for row in MonitorRules.filtered(recent, projectId: filter) where matchesSearch(row) {
-            if flagged.contains(row.id) {
-                saved.append(row)
-            } else if !row.sideTabClosed && row.manualUnread == true {
-                // Codex explicitly marked this conversation unread. It is
-                // user intent, so an old completion bypasses the first-use
-                // window while ordinary unread keeps the original cutoff.
-                unread.append(row)
-            } else if !row.sideTabClosed && row.unread == true && (row.completedEnd ?? 0) >= cutoff {
-                unread.append(row)
-            } else {
-                history.append(row)
-            }
+        let matches = MonitorRules.filtered(recent, projectId: filter).filter(matchesSearch)
+        hasClosed = matches.contains { $0.sideTabClosed }
+        unreadRows = matches.filter { row in
+            !row.sideTabClosed && (row.manualUnread == true ||
+                (row.unread == true && (row.completedEnd ?? 0) >= cutoff))
         }
-        pending = saved + unread
-        openHistory = history.filter { !$0.sideTabClosed }
-        clampPages()
+        unreadIDs = Set(unreadRows.map(\.id))
+        // Stable sort leaves pre-existing flags in completion order.
+        flaggedRows = matches.filter { flagged.contains($0.id) }.sorted {
+            (flaggedAt[$0.id] ?? 0) > (flaggedAt[$1.id] ?? 0)
+        }
+
+        panelPriority?.formUnion(unreadIDs)
+        let priority = panelPriority ?? unreadIDs
+        let opens = panelOpenTimes ?? openedAt
+        let visible = includeClosed ? matches : matches.filter { !$0.sideTabClosed }
+        history = visible.sorted { lhs, rhs in
+            let leftFirst = priority.contains(lhs.id)
+            let rightFirst = priority.contains(rhs.id)
+            if leftFirst != rightFirst { return leftFirst }
+            return max(lhs.completedEnd ?? 0, opens[lhs.id] ?? 0)
+                > max(rhs.completedEnd ?? 0, opens[rhs.id] ?? 0)
+        }
+        if historyPage >= historyPages { historyPage = historyPages - 1 }
     }
 
     /// Everything whose change can alter what the panel renders or how tall it
@@ -479,7 +527,8 @@ final class MonitorStore: ObservableObject {
             }
             parts.append(fields.joined(separator: "\u{1F}"))
         }
-        for row in pendingShown + recentShown {
+        for row in recentShown {
+            parts.append(unreadIDs.contains(row.id) ? "unread" : "")
             parts.append(flagged.contains(row.id) ? "flagged" : "")
             var fields: [String] = []
             fields.append(row.id)
@@ -492,7 +541,7 @@ final class MonitorStore: ObservableObject {
             fields.append(openingId == row.id ? "opening" : "")
             parts.append(fields.joined(separator: "\u{1F}"))
         }
-        parts.append("pending:\(pending.count):\(pendingPage)")
+        parts.append("\(conversationTab.rawValue):\(unreadRows.count):\(flaggedRows.count):\(hasClosed)")
         parts.append("history:\(history.count):\(historyPage):\(includeClosed)")
         parts.append(filter)
         parts.append(searchQuery)
@@ -731,6 +780,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func openFromMenuBar(_ sender: Any?) { showPanel() }
 
     private func showPanel() {
+        store.beginPanel()
         store.refresh()
         let preLayout = PanelLayoutEngine.layout(store: store, maxHeight: PanelMetrics.maxHeight)
         store.panelHeight = preLayout.panel
@@ -774,8 +824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func hidePanel() {
         panel?.orderOut(nil)
-        store.endSearch()
-        store.resetPages()
+        store.endPanel()
         hideHoverCard()
         removeOutsideClickMonitor()
     }
@@ -1221,37 +1270,29 @@ struct MonitorApp {
         let data = try! JSONSerialization.data(withJSONObject: ["now": day * 86400, "rows": rows])
         return try! JSONDecoder().decode(MonitorFeed.self, from: data)
     }
-    // Match titles across pages before slicing either group. Refresh and
-    // repeated Find commands must preserve the user's original page numbers.
     let search = MonitorStore.preview(historyFeed(day: 100))
+    search.historyPage = 1
     search.beginSearch()
     search.searchText = "  gta 标注  "
     check(search.recentShown.map(\.id) == ["22"] && search.historyPages == 1, "search reaches page three")
-    search.endSearch()
-    for i in 4...8 { search.toggleFlag(String(i)) }
-    search.pendingPage = 1
-    search.historyPage = 1
-    search.beginSearch()
-    search.searchText = "标注"
-    check(search.pendingPage == 0 && search.historyPage == 0 && search.pending.isEmpty, "query resets both pages")
+    check(search.historyPage == 0 && search.unreadRows.isEmpty, "query resets page and counts")
     search.loadPreview(historyFeed(day: 100))
-    check(search.searchText == "标注" && search.recentShown.map(\.id) == ["22"], "refresh preserves search")
+    check(search.searchText == "  gta 标注  " && search.recentShown.map(\.id) == ["22"], "refresh preserves search")
     search.beginSearch()
     search.toggleFlag("22")
-    check(search.pendingShown.map(\.id) == ["22"] && search.history.isEmpty, "flag moves a match without duplication")
-    search.toggleFlag("22")
+    check(search.flaggedRows.map(\.id) == ["22"] && search.history.count == 1, "flag preserves matching row")
     search.searchText = "no such title"
-    check(search.pending.isEmpty && search.history.isEmpty && search.recent.count == 24, "empty results preserve source")
+    check(search.flaggedRows.isEmpty && search.history.isEmpty && search.recent.count == 24, "empty results preserve source")
     search.searchText = ""
-    check(search.pending.count == 9 && search.history.count == 15 && search.searchVisible, "clear keeps search open")
+    check(search.unreadRows.count == 4 && search.history.count == 24 && search.searchVisible, "clear keeps search open")
     search.endSearch()
-    check(!search.searchVisible && search.pendingPage == 1 && search.historyPage == 1, "exit restores both pages")
+    check(!search.searchVisible && search.historyPage == 1, "exit restores original page")
     search.beginSearch()
     search.searchText = "GTA"
     search.filter = "demo"
-    check(search.history.isEmpty && search.pending.isEmpty, "project and search intersect")
+    check(search.history.isEmpty && search.flaggedRows.isEmpty, "project and search intersect")
     search.endSearch()
-    check(search.pendingPage == 0 && search.historyPage == 0, "project change invalidates saved pages")
+    check(search.historyPage == 0, "project change invalidates saved page")
 
     let byProject = MonitorStore.preview(fixture("recent-completed"))
     byProject.beginSearch()
@@ -1265,49 +1306,52 @@ struct MonitorApp {
 
     let first = MonitorStore(autoRefresh: false, preferences: prefs)
     first.loadPreview(historyFeed(day: 100))
-    check(first.pending.count == 4 && first.pendingShown.count == 4, "initial unread window and cap")
+    check(first.unreadRows.count == 4 && first.history.count == 24, "initial unread window and cap")
     check(first.history.last?.id == "23", "old unread remains in history")
     check(first.look == .system && first.look.appearance == nil, "system appearance by default")
     first.look = .midnight
     check(first.recentShown.count == 8 && first.historyPages == 3, "history page size")
     first.historyPage = 2
     first.loadPreview(historyFeed(day: 100))
-    check(first.recentShown.first?.id == "20" && first.recentShown.count == 4, "refresh keeps partial last page")
-    for i in 4...8 { first.toggleFlag(String(i)) }
-    first.pendingPage = 1
-    check(first.pendingShown.count == 1 && first.historyPage == 1, "independent pages and history clamp")
-    for i in 4...8 { first.toggleFlag(String(i)) }
-    check(first.pendingPage == 0 && first.pendingShown.count == 4, "pending page clamps after removal")
+    check(first.recentShown.first?.id == "16" && first.recentShown.count == 8, "refresh keeps last page")
+    for i in 0...8 { first.toggleFlag(String(i)) }
+    check(first.historyPage == 2 && first.history.count == 24, "flagging keeps recent page stable")
+    first.conversationTab = .flagged
+    check(first.historyPage == 0 && first.historyPages == 2, "flagged tab starts at page one")
+    first.historyPage = 1
+    check(first.recentShown.map(\.id) == ["0"], "most recently flagged first")
+    first.toggleFlag("0")
+    check(first.historyPage == 0 && first.recentShown.count == 8, "last removal clamps page")
+    for i in 1...8 { first.toggleFlag(String(i)) }
     first.toggleFlag("22")
-    check(first.pending.first?.id == "22" && first.history.count == 19, "flag takes priority without duplication")
     first.filter = "other"
-    check(first.historyPage == 0 && first.pendingPage == 0 && first.pending.count == 1 && first.history.isEmpty, "filter resets paging")
+    check(first.historyPage == 0 && first.flaggedRows.count == 1 && first.history.count == 1, "filter resets paging")
     let restored = MonitorStore(autoRefresh: false, preferences: UserDefaults(suiteName: suite))
     check(restored.look == .midnight && restored.look.appearance?.name == .darkAqua, "appearance survives restart")
     restored.loadPreview(historyFeed(day: 130))
-    check(restored.pending.count == 5 && restored.pending.first?.id == "22", "flags and unread survive restart and age")
+    check(restored.unreadRows.count == 4 && restored.flaggedRows.first?.id == "22", "flags and unread survive restart")
     restored.loadPreview(historyFeed(day: 130, unread: false, running: true))
-    check(restored.pending.isEmpty && restored.live.count == 1, "read and running leave pending")
+    check(restored.flaggedRows.isEmpty && restored.live.count == 1, "running task is shown only once")
     restored.loadPreview(historyFeed(day: 130, unread: false))
-    check(restored.pending.map(\.id) == ["22"], "flag survives reopening")
+    check(restored.flaggedRows.map(\.id) == ["22"], "flag survives reopening")
     restored.toggleFlag("22")
-    check(restored.pending.isEmpty && restored.history.count == 24, "unflag restores history")
+    check(restored.flaggedRows.isEmpty && restored.history.count == 24, "unflag preserves history")
     let manualSuite = suite + ".manual"
     let manualPrefs = UserDefaults(suiteName: manualSuite)!
     defer { manualPrefs.removePersistentDomain(forName: manualSuite) }
     let manual = MonitorStore(autoRefresh: false, preferences: manualPrefs)
     manual.loadPreview(historyFeed(day: 130, unread: false, manualUnread: true))
-    check(manual.pending.map(\.id) == ["10"], "manual unread includes old conversation outside cutoff")
+    check(manual.unreadRows.map(\.id) == ["10"], "manual unread includes old conversation outside cutoff")
     manual.loadPreview(historyFeed(day: 130, unread: false, running: true, manualUnread: true))
-    check(manual.pending.map(\.id) == ["10"] && manual.live.map(\.id) == ["22"], "refresh keeps manual pending and running row")
+    check(manual.unreadRows.map(\.id) == ["10"] && manual.live.map(\.id) == ["22"], "refresh keeps manual unread and running row")
     manual.toggleFlag("10")
-    check(manual.pending.map(\.id) == ["10"] && manual.pending.count == 1 && manual.history.count == 22, "flag takes priority over manual unread without duplication")
+    check(manual.unreadRows.map(\.id) == ["10"] && manual.flaggedRows.map(\.id) == ["10"] && manual.history.count == 23, "flag and manual unread coexist")
     manual.toggleFlag("10")
-    check(manual.pending.map(\.id) == ["10"] && manual.pending.count == 1, "unflag keeps manual unread pending")
+    check(manual.unreadRows.map(\.id) == ["10"] && manual.unreadRows.count == 1, "unflag keeps manual unread")
     manual.loadPreview(historyFeed(day: 130, unread: false))
-    check(manual.pending.isEmpty && manual.history.count == 24, "cleared manual receipt falls back to history")
+    check(manual.unreadRows.isEmpty && manual.history.count == 24, "cleared manual receipt falls back to history")
     manual.loadPreview(historyFeed(day: 130, unread: true, manualUnread: false))
-    check(manual.pending.isEmpty && manual.history.count == 24, "ordinary unread still respects original cutoff")
+    check(manual.unreadRows.isEmpty && manual.history.count == 24, "ordinary unread still respects original cutoff")
     manualPrefs.synchronize()
     let advancedSuite = suite + ".advanced"
     let advancedPrefs = UserDefaults(suiteName: advancedSuite)!
@@ -1315,10 +1359,9 @@ struct MonitorApp {
     advancedPrefs.set(130 * 86400.0, forKey: "unreadSince")
     let advanced = MonitorStore(autoRefresh: false, preferences: advancedPrefs)
     advanced.loadPreview(historyFeed(day: 131, unread: true, completedDay: 131))
-    check(advanced.pending.map(\.id) == ["0", "1"], "new ordinary unread enters fixed window after restart")
+    check(advanced.unreadRows.map(\.id) == ["0", "1"], "new ordinary unread enters fixed window after restart")
     advanced.loadPreview(historyFeed(day: 131, unread: false, manualUnread: true))
-    check(advanced.pending.map(\.id) == ["10"], "old manual unread bypasses fixed cutoff after restart")
-
+    check(advanced.unreadRows.map(\.id) == ["10"], "old manual unread bypasses fixed cutoff after restart")
 
     let regressMixedJSON = #"{"id":"m1","title":"mixed","turns":[{"status":"interrupted","start":100,"end":104,"duration":4},{"status":"completed","start":50,"end":94,"duration":44}]}"#
     let regressMixed = try! JSONDecoder().decode(TaskRow.self, from: Data(regressMixedJSON.utf8))
@@ -1330,16 +1373,16 @@ struct MonitorApp {
     check(MonitorRules.recentRows([regressSide], now: 200).map(\.id) == ["s1"], "side conversations included in recent")
     let tabs = MonitorStore.preview(fixture("side-tabs"))
     check(tabs.live.map(\.id) == ["active"], "closed tab cannot hide running work")
-    check(tabs.pending.isEmpty && tabs.recentShown.map(\.id) == ["open", "unknown"], "closed unread only in history")
+    check(tabs.unreadRows.isEmpty && tabs.recentShown.map(\.id) == ["open", "unknown"], "closed unread only in history")
     check(tabs.hasClosed, "short list can expand for hidden side tabs")
     tabs.includeClosed = true
     check(tabs.recentShown.map(\.id) == ["closed", "open", "unknown"], "chronological history")
     check(tabs.recentShown.first?.parentThreadId == "main" && tabs.recentShown.first?.displayProject == "dataworks", "parent metadata decoded")
     tabs.includeClosed = false
     tabs.toggleFlag("closed")
-    check(tabs.pending.map(\.id) == ["closed"] && !tabs.hasClosed, "manual flag overrides hidden tab")
+    check(tabs.flaggedRows.map(\.id) == ["closed"] && tabs.hasClosed, "hidden tab remains accessible in flagged")
     tabs.toggleFlag("closed")
-    check(tabs.pending.isEmpty && tabs.hasClosed, "unflag returns closed tab to history")
+    check(tabs.flaggedRows.isEmpty && tabs.hasClosed, "unflag returns closed tab to history")
     tabs.selectProject("dataworks")
     check(tabs.recentShown.isEmpty && tabs.hasClosed, "only a hidden tab in the parent project")
     tabs.includeClosed = true
@@ -1350,6 +1393,33 @@ struct MonitorApp {
     check(tabs.hasClosed && tabs.recentShown.isEmpty, "closed matches stay hidden")
     tabs.includeClosed = true
     check(tabs.recentShown.map(\.id) == ["closed"], "search uses the parent project of side conversations")
-    print("selftest passed: search, filtering, expansion, status precedence, recent completed, completion precedence, and side distinction")
+    // Existing flags lack timestamps. They stay accessible and follow new flags.
+    prefs.set(["8", "3"], forKey: "followUpThreads")
+    let order = MonitorStore(autoRefresh: false, preferences: prefs)
+    order.loadPreview(historyFeed(day: 100, manualUnread: true))
+    order.beginPanel()
+    check(order.flaggedRows.map(\.id) == ["3", "8"], "legacy flags use completion order")
+    let beforeRead = order.recentShown.map(\.id)
+    check(beforeRead == ["0", "1", "2", "3", "10", "4", "5", "6"], "unread before read, regardless of flag")
+    order.toggleFlag("10")
+    check(order.recentShown.map(\.id) == beforeRead && order.unreadIDs.contains("10"), "flag leaves dot and position")
+    order.recordOpen("10")
+    order.loadPreview(historyFeed(day: 100))
+    check(!order.unreadIDs.contains("10") && order.recentShown.map(\.id) == beforeRead, "receipt clears dot in place")
+    order.conversationTab = .unread
+    check(order.recentShown.map(\.id) == ["0", "1", "2", "3"], "unread only including flagged")
+    order.conversationTab = .flagged
+    check(order.recentShown.map(\.id) == ["10", "3", "8"], "new flag before legacy flags")
+    order.endPanel()
+    order.beginPanel()
+    check(order.conversationTab == .recent && order.recentShown.map(\.id) == beforeRead, "opened conversation follows remaining unread")
+    order.loadPreview(historyFeed(day: 100, unread: false))
+    check(order.recentShown.map(\.id) == beforeRead && order.unreadRows.isEmpty, "read receipts keep rows stable")
+    order.endPanel()
+    let reopened = MonitorStore(autoRefresh: false, preferences: prefs)
+    reopened.loadPreview(historyFeed(day: 100, unread: false))
+    check(reopened.history.first?.id == "10" && reopened.flaggedRows.first?.id == "10", "opens and flags persist independently")
+    check(reopened.history.first?.completedEnd == 90 * 86400, "opening does not change completion time")
+    print("selftest passed: conversation tabs, read receipts, flags, recency, paging, search, projects and side conversations")
     exit(0)
 }
