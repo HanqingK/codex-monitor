@@ -75,6 +75,57 @@ enum ConversationTab: String, CaseIterable {
     case flagged = "已标记"
 }
 
+/// The application owns recovery of its loopback feed. Let the HTTP server's
+/// bind enforce single-instance operation, and reuse any already running feed.
+@MainActor
+private final class LocalFeedService {
+    private var process: Process?
+    private var nextAttempt: TimeInterval = 0
+
+    func connectionFailed(_ error: Error) {
+        // A slow snapshot or HTTP error can occur while the service is healthy.
+        guard (error as? URLError)?.code == .cannotConnectToHost else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard process?.isRunning != true, now >= nextAttempt else { return }
+        nextAttempt = now + 5
+        guard let script = Bundle.main.url(forResource: "server", withExtension: "py", subdirectory: "Backend") else {
+            NSLog("Codex Monitor: bundled backend is missing")
+            return
+        }
+        let fm = FileManager.default
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        let candidates = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+            + path.split(separator: ":").filter { $0.hasPrefix("/") }.map { String($0) + "/python3" }
+            + ["/usr/bin/python3"]
+        guard let python = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+            NSLog("Codex Monitor: Python 3 is unavailable")
+            return
+        }
+        do {
+            let directory = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Codex Monitor", isDirectory: true)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let log = directory.appendingPathComponent("server.log")
+            if !fm.fileExists(atPath: log.path) {
+                fm.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            }
+            let output = try FileHandle(forWritingTo: log)
+            defer { try? output.close() }
+            try output.seekToEnd()
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: python)
+            child.arguments = ["-B", script.path]
+            child.currentDirectoryURL = script.deletingLastPathComponent()
+            child.standardInput = FileHandle.nullDevice
+            child.standardOutput = output
+            child.standardError = output
+            try child.run()
+            process = child
+        } catch {
+            NSLog("Codex Monitor: could not start backend: %@", error.localizedDescription)
+        }
+    }
+}
+
 @MainActor
 final class MonitorStore: ObservableObject {
     @Published private(set) var feed: MonitorFeed? {
@@ -128,6 +179,7 @@ final class MonitorStore: ObservableObject {
     @Published var arrowX: CGFloat = PanelMetrics.width / 2
 
     private var timer: Timer?
+    private let localFeedService: LocalFeedService?
     private let endpoint = URL(string: "http://127.0.0.1:8765/api")!
     private let accountEndpoint = URL(string: "http://127.0.0.1:8765/api/account")!
     private var requestInFlight = false
@@ -135,6 +187,7 @@ final class MonitorStore: ObservableObject {
     private var openHintTask: Task<Void, Never>?
 
     init(autoRefresh: Bool = true, preferences: UserDefaults? = nil) {
+        self.localFeedService = autoRefresh ? LocalFeedService() : nil
         let defaults = preferences ?? (autoRefresh ? UserDefaults.standard : nil)
         self.defaults = defaults
         self.look = PanelAppearance(rawValue: defaults?.string(forKey: "panelAppearance") ?? "") ?? .system
@@ -247,7 +300,8 @@ final class MonitorStore: ObservableObject {
             // preserving it across the every-3-second refresh for live ones.
             let liveIds = Set(MonitorRules.liveRows(next.rows).map(\.id))
             if !expanded.isSubset(of: liveIds) { expanded.formIntersection(liveIds) }
-        case .failure:
+        case .failure(let error):
+            localFeedService?.connectionFailed(error)
             failures += 1
             if failures >= 5 { connected = false }
         }

@@ -37,10 +37,10 @@
 
 ```bash
 ./app/build.sh          # 编译、组装 CodexMonitorMenu.app、ad-hoc 签名
-./scripts/run-menu.sh   # 必要时启动本机只读 feed，再打开应用
+./scripts/run-menu.sh   # 打开应用，由应用自动启动或恢复本机只读 feed
 ```
 
-或双击 `Start.command`。
+也可以双击 `Start.command` 或已安装的应用。应用内置后台服务，连接本机服务失败时使用已安装的 Python 3 启动服务，后台日志位于 `~/Library/Logs/Codex Monitor/server.log`。
 
 ## 测试
 

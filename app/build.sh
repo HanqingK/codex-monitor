@@ -24,6 +24,8 @@ cp app/.build/release/CodexMonitorMenu $bundle/Contents/MacOS/CodexMonitorMenu
 cp app/Info.plist $bundle/Contents/Info.plist
 cp app/Resources/AppIcon.png $bundle/Contents/Resources/AppIcon.png
 cp app/Resources/MenuGlyph.png $bundle/Contents/Resources/MenuGlyph.png
+mkdir -p "$bundle/Contents/Resources/Backend"
+cp server.py live.py activity.py project_map.py account_quota.py index.html "$bundle/Contents/Resources/Backend/"
 if [ -f app/Resources/AppIcon.icns ];then cp app/Resources/AppIcon.icns $bundle/Contents/Resources/AppIcon.icns; /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' $bundle/Contents/Info.plist; fi
 codesign --force --deep --sign - $bundle
 print "Built: $PWD/$bundle"

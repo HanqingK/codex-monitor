@@ -37,10 +37,10 @@ Requires macOS 14+ and Xcode Command Line Tools (Swift).
 
 ```bash
 ./app/build.sh          # compiles, assembles CodexMonitorMenu.app, ad-hoc signs
-./scripts/run-menu.sh   # starts the local read-only feed if needed, then opens the app
+./scripts/run-menu.sh   # opens the app, which starts and recovers its local read-only feed
 ```
 
-Or double-click `Start.command`.
+Or double-click `Start.command` or the installed app. The app bundles the feed and uses an installed Python 3 interpreter to start it when the loopback connection is refused. Backend logs are in `~/Library/Logs/Codex Monitor/server.log`.
 
 ## Tests
 
