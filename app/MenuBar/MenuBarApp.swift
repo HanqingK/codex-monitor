@@ -193,7 +193,6 @@ final class MonitorStore: ObservableObject {
         self.look = PanelAppearance(rawValue: defaults?.string(forKey: "panelAppearance") ?? "") ?? .system
         self.flagged = Set(defaults?.stringArray(forKey: "followUpThreads") ?? [])
         self.flaggedAt = defaults?.dictionary(forKey: "followUpTimes") as? [String: Double] ?? [:]
-        self.openedAt = defaults?.dictionary(forKey: "monitorOpenTimes") as? [String: Double] ?? [:]
         self.unreadSince = defaults?.object(forKey: "unreadSince") as? Double
         // Tests build a store without starting a network request.
         if autoRefresh { refresh() }
@@ -324,7 +323,6 @@ final class MonitorStore: ObservableObject {
                 let status = (response as? HTTPURLResponse)?.statusCode
                 if error == nil, status == 204 {
                     self.openingId = nil
-                    self.recordOpen(id)
                     self.flash("已交给 Codex 打开")
                 } else {
                     self.openingId = nil
@@ -431,11 +429,6 @@ final class MonitorStore: ObservableObject {
     private(set) var unreadIDs: Set<String> = []
     private(set) var hasClosed = false
     private var flaggedAt: [String: Double]
-    private var openedAt: [String: Double]
-    // Keep sorting separate from the live dots. A receipt can clear the dot
-    // immediately without moving the row under the pointer.
-    private var panelPriority: Set<String>?
-    private var panelOpenTimes: [String: Double]?
     private var pageBeforeSearch: Int?
     private let pageSize = 8
 
@@ -451,14 +444,10 @@ final class MonitorStore: ObservableObject {
     var recentShown: [TaskRow] { Array(visibleHistory.dropFirst(historyPage * pageSize).prefix(pageSize)) }
 
     func beginPanel() {
-        panelPriority = []
-        panelOpenTimes = openedAt
         rebuildHistory()
     }
 
     func endPanel() {
-        panelPriority = nil
-        panelOpenTimes = nil
         endSearch()
         conversationTab = .recent
         resetPages()
@@ -486,11 +475,6 @@ final class MonitorStore: ObservableObject {
             pageBeforeSearch = nil
         }
         onSearchChange?()
-    }
-
-    func recordOpen(_ id: String) {
-        openedAt[id] = Date().timeIntervalSince1970
-        defaults?.set(openedAt, forKey: "monitorOpenTimes")
     }
 
     func toggleFlag(_ id: String) {
@@ -526,17 +510,9 @@ final class MonitorStore: ObservableObject {
             (flaggedAt[$0.id] ?? 0) > (flaggedAt[$1.id] ?? 0)
         }
 
-        panelPriority?.formUnion(unreadIDs)
-        let priority = panelPriority ?? unreadIDs
-        let opens = panelOpenTimes ?? openedAt
-        let visible = includeClosed ? matches : matches.filter { !$0.sideTabClosed }
-        history = visible.sorted { lhs, rhs in
-            let leftFirst = priority.contains(lhs.id)
-            let rightFirst = priority.contains(rhs.id)
-            if leftFirst != rightFirst { return leftFirst }
-            return max(lhs.completedEnd ?? 0, opens[lhs.id] ?? 0)
-                > max(rhs.completedEnd ?? 0, opens[rhs.id] ?? 0)
-        }
+        // `recent` already uses MonitorRules.recentRows; filtering preserves
+        // its completedEnd ordering regardless of unread or flag state.
+        history = includeClosed ? matches : matches.filter { !$0.sideTabClosed }
         if historyPage >= historyPages { historyPage = historyPages - 1 }
     }
 
@@ -1448,32 +1424,37 @@ struct MonitorApp {
     tabs.includeClosed = true
     check(tabs.recentShown.map(\.id) == ["closed"], "search uses the parent project of side conversations")
     // Existing flags lack timestamps. They stay accessible and follow new flags.
+    // Legacy open timestamps must not influence recency.
     prefs.set(["8", "3"], forKey: "followUpThreads")
+    let legacyOpens: [String: Double] = ["10": 101 * 86400, "4": 102 * 86400]
+    prefs.set(legacyOpens, forKey: "monitorOpenTimes")
     let order = MonitorStore(autoRefresh: false, preferences: prefs)
     order.loadPreview(historyFeed(day: 100, manualUnread: true))
     order.beginPanel()
     check(order.flaggedRows.map(\.id) == ["3", "8"], "legacy flags use completion order")
-    let beforeRead = order.recentShown.map(\.id)
-    check(beforeRead == ["0", "1", "2", "3", "10", "4", "5", "6"], "unread before read, regardless of flag")
+    let completionOrder = (0..<24).map(String.init)
+    let beforeRead = Array(completionOrder.prefix(8))
+    check(order.history.map(\.id) == completionOrder, "recent strictly follows completedEnd")
+    check(order.recentShown.map(\.id) == beforeRead, "legacy open times do not reorder recent")
     order.toggleFlag("10")
     check(order.recentShown.map(\.id) == beforeRead && order.unreadIDs.contains("10"), "flag leaves dot and position")
-    order.recordOpen("10")
     order.loadPreview(historyFeed(day: 100))
-    check(!order.unreadIDs.contains("10") && order.recentShown.map(\.id) == beforeRead, "receipt clears dot in place")
+    check(!order.unreadIDs.contains("10") && order.recentShown.map(\.id) == beforeRead, "receipt clears dot without reordering")
     order.conversationTab = .unread
-    check(order.recentShown.map(\.id) == ["0", "1", "2", "3"], "unread only including flagged")
+    check(order.recentShown.map(\.id) == ["0", "1", "2", "3"], "unread tab keeps completed order")
     order.conversationTab = .flagged
     check(order.recentShown.map(\.id) == ["10", "3", "8"], "new flag before legacy flags")
     order.endPanel()
     order.beginPanel()
-    check(order.conversationTab == .recent && order.recentShown.map(\.id) == beforeRead, "opened conversation follows remaining unread")
+    check(order.conversationTab == .recent && order.recentShown.map(\.id) == beforeRead, "unread receipt keeps recent position after reopen")
     order.loadPreview(historyFeed(day: 100, unread: false))
-    check(order.recentShown.map(\.id) == beforeRead && order.unreadRows.isEmpty, "read receipts keep rows stable")
+    check(order.recentShown.map(\.id) == beforeRead && order.unreadRows.isEmpty, "clearing unread keeps completed order")
     order.endPanel()
     let reopened = MonitorStore(autoRefresh: false, preferences: prefs)
     reopened.loadPreview(historyFeed(day: 100, unread: false))
-    check(reopened.history.first?.id == "10" && reopened.flaggedRows.first?.id == "10", "opens and flags persist independently")
-    check(reopened.history.first?.completedEnd == 90 * 86400, "opening does not change completion time")
+    check(reopened.history.map(\.id) == completionOrder && reopened.flaggedRows.first?.id == "10", "flags persist without changing recency")
+    check(reopened.history.first { $0.id == "10" }?.completedEnd == 90 * 86400, "opening does not change completion time")
+    check((prefs.dictionary(forKey: "monitorOpenTimes") as? [String: Double]) == legacyOpens, "legacy open times stay untouched")
     print("selftest passed: conversation tabs, read receipts, flags, recency, paging, search, projects and side conversations")
     exit(0)
 }
